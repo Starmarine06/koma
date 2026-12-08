@@ -4,3 +4,8 @@ dist/
 web/src-tauri/gen/
 __pycache__/
 *.pyc
+
+# private notes, never committed
+PLAN.md
+PRODUCT.md
+.impeccable/
