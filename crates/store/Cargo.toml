@@ -1,0 +1,9 @@
+[package]
+name = "koma-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+koma-core = { path = "../core" }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }

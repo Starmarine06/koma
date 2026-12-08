@@ -1,0 +1,26 @@
+[package]
+name = "koma-native"
+version.workspace = true
+edition.workspace = true
+description = "Koma, native (no webview)"
+
+[[bin]]
+name = "koma"
+path = "src/main.rs"
+
+[dependencies]
+koma-core = { path = "../crates/core" }
+koma-tracker = { path = "../crates/tracker" }
+koma-store = { path = "../crates/store" }
+slint = "1"
+koma-ext = { path = "../crates/ext" }
+koma-engine = { path = "../crates/engine" }
+async-trait = "0.1"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "process", "fs", "net", "io-util", "sync"] }
+reqwest = { version = "0.13", features = ["json"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+serde_json = "1.0.157"
+serde = "1.0.229"
+
+[build-dependencies]
+slint-build = "1.19.1"

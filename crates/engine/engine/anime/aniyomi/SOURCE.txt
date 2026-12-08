@@ -1,0 +1,1 @@
+Subset of aniyomiorg/aniyomi source-api (animesource package), Apache-2.0, unmodified. Commit: 97414446b8a95994c72dd33c41c971a89d4d25b8

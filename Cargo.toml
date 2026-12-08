@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/tracker", "crates/store", "crates/ext", "crates/engine", "web/src-tauri", "native"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.1"
+
+# Debug builds run the recommender's scoring and the cache compression unoptimised, which is many times slower than a release build.
+[profile.dev.package.koma-tracker]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.serde_json]
+opt-level = 3

@@ -1,0 +1,6 @@
+target/
+node_modules/
+dist/
+web/src-tauri/gen/
+__pycache__/
+*.pyc

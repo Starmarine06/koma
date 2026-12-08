@@ -1,0 +1,209 @@
+/* Koma shell tokens. Everything derives from --hue, so the user's accent tints the whole shell. */
+:root {
+  --hue: 195;
+  --chroma: 0.13;
+  --radius: 8px;
+  --card: calc(var(--radius) + 2px);
+  --poster-min: 156px;
+  --tile: calc(var(--poster-min) + 24px);
+  --font: 15px;
+  --d: 1; /* density multiplier */
+
+  --s1: calc(0.25rem * var(--d));
+  --s2: calc(0.5rem * var(--d));
+  --s3: calc(0.75rem * var(--d));
+  --s4: calc(1rem * var(--d));
+  --s5: calc(1.5rem * var(--d));
+  --s6: calc(2rem * var(--d));
+
+  --shell: oklch(0.08 0.012 var(--hue));
+  --bg: oklch(0.185 0.02 var(--hue));
+  --rail: oklch(0.165 0.022 var(--hue));
+  --panel: oklch(0.235 0.022 var(--hue));
+  --panel-2: oklch(0.285 0.024 var(--hue));
+  --line: oklch(0.34 0.024 var(--hue));
+  --text: oklch(0.95 0.01 var(--hue));
+  --dim: oklch(0.76 0.02 var(--hue));
+  --faint: oklch(0.64 0.02 var(--hue));
+  --accent: oklch(0.8 var(--chroma) var(--hue));
+  --accent-soft: color-mix(in oklch, var(--accent) 22%, var(--panel));
+  --on-accent: oklch(0.2 0.035 var(--hue));
+  --danger: oklch(0.7 0.16 25);
+  --shadow: 0 2px 6px oklch(0 0 0 / 0.28), 0 10px 28px oklch(0 0 0 / 0.22);
+
+  --st-current: var(--accent);
+  --st-planning: oklch(0.74 0.07 250);
+  --st-completed: oklch(0.78 0.13 150);
+  --st-paused: oklch(0.83 0.13 82);
+  --st-dropped: oklch(0.72 0.13 25);
+  --st-repeating: oklch(0.77 0.1 300);
+
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-legend: "Bahnschrift SemiCondensed", "Bahnschrift", "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  color-scheme: dark;
+}
+
+[data-theme='light'] {
+  --shell: oklch(0.89 0.015 var(--hue));
+  --bg: oklch(0.955 0.012 var(--hue));
+  --rail: oklch(0.905 0.022 var(--hue));
+  --panel: oklch(0.985 0.006 var(--hue));
+  --panel-2: oklch(0.925 0.016 var(--hue));
+  --line: oklch(0.83 0.02 var(--hue));
+  --text: oklch(0.22 0.02 var(--hue));
+  --dim: oklch(0.4 0.02 var(--hue));
+  --faint: oklch(0.5 0.02 var(--hue));
+  --accent: oklch(0.52 calc(var(--chroma) + 0.04) var(--hue));
+  --accent-soft: color-mix(in oklch, var(--accent) 16%, var(--panel));
+  --on-accent: oklch(0.985 0.01 var(--hue));
+  --danger: oklch(0.52 0.19 25);
+  --shadow: 0 2px 5px oklch(0.3 0.03 var(--hue) / 0.14), 0 10px 24px oklch(0.3 0.03 var(--hue) / 0.12);
+  --st-planning: oklch(0.5 0.09 250);
+  --st-completed: oklch(0.5 0.12 150);
+  --st-paused: oklch(0.55 0.12 70);
+  --st-dropped: oklch(0.5 0.16 25);
+  --st-repeating: oklch(0.5 0.12 300);
+  color-scheme: light;
+}
+
+[data-theme='amoled'] {
+  --shell: #000;
+  --bg: #000;
+  --rail: oklch(0.1 0.012 var(--hue));
+  --panel: oklch(0.16 0.014 var(--hue));
+  --panel-2: oklch(0.21 0.016 var(--hue));
+  --line: oklch(0.28 0.018 var(--hue));
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { font-size: var(--font); }
+html, body, #app { height: 100%; margin: 0; }
+html, body { overscroll-behavior-x: none; } /* the app handles the swipe itself; the webview's own page-history swipe must stay out */
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+  line-height: 1.45;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+  font-variant-numeric: tabular-nums;
+}
+h1, h2, h3, p { margin: 0; }
+button { font: inherit; color: inherit; }
+img { -webkit-user-drag: none; user-select: none; }
+input, textarea { user-select: text; -webkit-user-select: text; cursor: text; font: inherit; color: inherit; }
+.selectable, .selectable * { user-select: text; -webkit-user-select: text; cursor: text; }
+::selection { background: color-mix(in oklch, var(--accent) 45%, transparent); color: var(--text); }
+::placeholder { color: var(--faint); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:focus:not(:focus-visible) { outline: none; }
+
+/* scrollbars follow the palette */
+* { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+::-webkit-scrollbar { width: 12px; height: 12px; }
+::-webkit-scrollbar-thumb { background: var(--line); border-radius: 99px; border: 3px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb:hover { background: var(--faint); background-clip: content-box; border: 3px solid transparent; }
+::-webkit-scrollbar-track { background: transparent; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}
+[data-motion='off'] *, [data-motion='off'] *::before, [data-motion='off'] *::after { animation: none !important; transition: none !important; }
+
+.legend { font-family: var(--font-legend); text-transform: uppercase; letter-spacing: 0.06em; font-size: 0.72rem; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ---- shared controls: one vocabulary across every screen ---- */
+.btn {
+  display: inline-flex; align-items: center; gap: var(--s2); justify-content: center;
+  height: calc(2.1rem + (var(--d) - 1) * 0.6rem); padding: 0 var(--s5); border-radius: 99px; font-weight: 600;
+  background: var(--panel-2); border: 1px solid transparent; cursor: pointer; font-size: 0.9rem; white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, transform 0.1s;
+}
+.btn:hover:not(:disabled) { background: color-mix(in oklch, var(--panel-2) 82%, var(--text)); transform: scale(1.03); }
+.btn:active:not(:disabled) { transform: scale(0.98); }
+.btn:disabled { opacity: 0.45; cursor: default; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 700; }
+.btn.primary:hover:not(:disabled) { background: color-mix(in oklch, var(--accent) 88%, var(--text)); }
+.btn.ghost { background: transparent; border-color: transparent; }
+.btn.ghost:hover:not(:disabled) { background: var(--panel-2); }
+.btn.danger:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
+.btn.icon { width: 2.1rem; padding: 0; border-radius: 50%; }
+
+.field {
+  height: calc(2.3rem + (var(--d) - 1) * 0.6rem); padding: 0 var(--s4); border-radius: 99px;
+  background: var(--panel-2); border: 1px solid transparent; outline: none; min-width: 0;
+}
+.field:focus { border-color: var(--text); }
+
+.seg { display: inline-flex; background: var(--panel); border-radius: 99px; padding: 3px; gap: 2px; }
+.seg button {
+  border: 0; background: transparent; cursor: pointer; padding: 0 var(--s4); height: calc(1.8rem + (var(--d) - 1) * 0.5rem);
+  border-radius: 99px; color: var(--dim); font-size: 0.88rem; font-weight: 600;
+}
+.seg button:hover { color: var(--text); }
+.seg button.on { background: var(--text); color: var(--bg); }
+
+.chip {
+  display: inline-flex; align-items: center; gap: var(--s2); height: 1.8rem; padding: 0 var(--s3); cursor: pointer;
+  border-radius: 99px; border: 0; background: var(--panel-2); color: var(--text); font-size: 0.85rem; font-weight: 600; height: 2rem; padding: 0 var(--s4);
+}
+.chip:hover { background: color-mix(in oklch, var(--panel-2) 80%, var(--text)); }
+.chip.on { background: var(--text); color: var(--bg); }
+.chip small { opacity: 0.75; font-variant-numeric: tabular-nums; }
+
+.panel { background: var(--panel); border: 1px solid transparent; border-radius: var(--card); }
+.dim { color: var(--dim); }
+.err { color: var(--danger); }
+
+.skeleton { background: linear-gradient(100deg, var(--panel) 30%, var(--panel-2) 50%, var(--panel) 70%); background-size: 200% 100%; animation: sk 1.3s linear infinite; border-radius: var(--radius); }
+@keyframes sk { to { background-position: -200% 0; } }
+
+/* the chosen poster size is the picture itself; the tile adds its padding around it */
+.grid { display: grid; grid-template-columns: repeat(auto-fill, var(--tile)); justify-content: start; gap: var(--s5) var(--s4); }
+.page { padding: var(--s5) var(--s6) var(--s6); max-width: 1600px; }
+.page-head { display: flex; align-items: center; gap: var(--s4); margin-bottom: var(--s4); }
+.page-head h1 { font-size: 1.9rem; font-weight: 800; letter-spacing: -0.02em; margin-right: auto; }
+.empty { display: grid; justify-items: start; gap: var(--s3); padding: var(--s5); max-width: 52ch; }
+.empty h2 { font-size: 1.05rem; }
+.empty p { color: var(--dim); }
+
+/* appearance options */
+[data-fontfam='serif'] { --font-ui: Georgia, "Times New Roman", serif; }
+[data-fontfam='mono'] { --font-ui: "Cascadia Mono", Consolas, monospace; }
+[data-fontfam='humanist'] { --font-ui: "Trebuchet MS", "Segoe UI", sans-serif; }
+[data-contrast='high'] {
+  --dim: color-mix(in oklch, var(--text) 90%, var(--bg));
+  --faint: color-mix(in oklch, var(--text) 74%, var(--bg));
+  --line: color-mix(in oklch, var(--text) 40%, var(--bg));
+}
+
+/* ---- motion: things ease in instead of popping. Turned off by Appearance > Motion and by the OS reduce-motion setting. ---- */
+:root { --ease: cubic-bezier(0.22, 1, 0.36, 1); }
+@keyframes rise { from { opacity: 0; transform: translateY(14px); } }
+@keyframes fade { from { opacity: 0; } }
+@keyframes pop { from { opacity: 0; transform: scale(0.96) translateY(6px); } }
+@keyframes slidein { from { opacity: 0; transform: translateX(18px); } }
+.page { animation: rise 0.34s var(--ease) backwards; }
+.page > section, .page > .panel, .page > .hero { animation: rise 0.45s var(--ease) backwards; }
+.page > :nth-child(2) { animation-delay: 40ms; }
+.page > :nth-child(3) { animation-delay: 80ms; }
+.page > :nth-child(4) { animation-delay: 120ms; }
+.page > :nth-child(5) { animation-delay: 160ms; }
+.page > :nth-child(n + 6) { animation-delay: 200ms; }
+.grid > *, .shelf > * { animation: rise 0.45s var(--ease) backwards; }
+:is(.grid, .shelf) > :nth-child(2) { animation-delay: 30ms; }
+:is(.grid, .shelf) > :nth-child(3) { animation-delay: 60ms; }
+:is(.grid, .shelf) > :nth-child(4) { animation-delay: 90ms; }
+:is(.grid, .shelf) > :nth-child(5) { animation-delay: 120ms; }
+:is(.grid, .shelf) > :nth-child(6) { animation-delay: 150ms; }
+:is(.grid, .shelf) > :nth-child(7) { animation-delay: 180ms; }
+:is(.grid, .shelf) > :nth-child(8) { animation-delay: 210ms; }
+:is(.grid, .shelf) > :nth-child(n + 9) { animation-delay: 240ms; }
+.btn, .seg button, .chip, button.field { transition: background 0.18s var(--ease), transform 0.18s var(--ease), border-color 0.18s, color 0.18s, opacity 0.18s; }
+.seg button:active, .chip:active { transform: scale(0.95); }
+.empty { animation: pop 0.4s var(--ease) both; }
+/* nothing runs while the window is hidden or minimised */
+html.away *, html.away *::before, html.away *::after { animation-play-state: paused !important; }

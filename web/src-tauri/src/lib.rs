@@ -1,0 +1,666 @@
+use koma_engine::{engine, torrent};
+
+/// Lets the shared engine report progress to the window.
+pub struct WinEmit(pub tauri::AppHandle);
+impl koma_engine::Emit for WinEmit {
+    fn emit(&self, name: &str, payload: serde_json::Value) {
+        use tauri::Emitter;
+        let _ = self.0.emit(name, payload);
+    }
+}
+
+mod transcode;
+mod cinema;
+mod downloads;
+mod media;
+mod player;
+mod release;
+mod sources;
+
+use koma_core::{Media, MediaKind, Progress};
+use koma_store::Store;
+use koma_tracker::{AniList, ListEntry, MediaDetail, Viewer, oauth};
+use std::time::Duration;
+use tauri::{Manager, State};
+use tauri_plugin_opener::OpenerExt;
+
+type Tracker<'a> = State<'a, AniList>;
+type Db<'a> = State<'a, Store>;
+
+/// App data folder. A debug build can point it elsewhere with KOMA_DATA_DIR so tests never touch real data.
+pub fn data_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
+    if cfg!(debug_assertions)
+        && let Some(d) = std::env::var_os("KOMA_DATA_DIR")
+    {
+        return std::path::PathBuf::from(d);
+    }
+    app.path().app_data_dir().unwrap_or_default()
+}
+
+/// Same for every window (WebView2 requires it), and lets the mini player start playing without a click.
+const WEBVIEW_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+
+/// Recommendations from the user's taste. `mode` is "for_you" (a curated list) or "next" (shows worth starting now).
+/// The AniList data behind it is cached on disk for six hours; `refresh` fetches it again.
+static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Only what the recommender reads, so the file on disk stays small: weak tags go, and the baseline set loses its titles and covers.
+fn compact(mut inp: koma_tracker::reco::Inputs) -> koma_tracker::reco::Inputs {
+    // the strongest few tags are all the model reads
+    let trim = |i: &mut koma_tracker::reco::Item| {
+        i.tags.retain(|t| t.1 >= 60);
+        i.tags.sort_by(|a, b| b.1.cmp(&a.1));
+        i.tags.truncate(8);
+    };
+    for s in &mut inp.seen {
+        trim(&mut s.item);
+        s.item.cover = None; // only suggestions are drawn, never the user's own list
+    }
+    inp.candidates.iter_mut().for_each(trim);
+    for u in &mut inp.universe {
+        trim(u);
+        u.title.clear();
+        u.cover = None;
+        u.prequels.clear();
+    }
+    inp
+}
+
+/// The cache is stored compressed (it is repetitive text, so it shrinks to a fraction of its size). A plain file from an
+/// older version is still read.
+fn read_cache(file: &std::path::Path) -> Option<(u64, u64, koma_tracker::reco::Inputs)> {
+    use std::io::Read;
+    if let Ok(f) = std::fs::File::open(file.with_extension("json.gz")) {
+        let mut raw = vec![];
+        flate2::read::GzDecoder::new(f).read_to_end(&mut raw).ok()?;
+        return serde_json::from_slice(&raw).ok();
+    }
+    std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+fn write_cache(file: &std::path::Path, v: &(u64, u64, &koma_tracker::reco::Inputs)) {
+    use std::io::Write;
+    let Ok(raw) = serde_json::to_vec(v) else { return };
+    let mut z = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+    if z.write_all(&raw).is_ok()
+        && let Ok(out) = z.finish()
+        && std::fs::write(file.with_extension("json.gz"), out).is_ok()
+    {
+        let _ = std::fs::remove_file(file); // the old uncompressed copy
+    }
+}
+
+async fn fetch_inputs(state: AniList, user_id: u64, recent: std::collections::HashMap<u64, f32>, file: std::path::PathBuf, now: u64) -> Result<koma_tracker::reco::Inputs, String> {
+    let inp = compact(state.reco_inputs(user_id, &recent).await.map_err(|e| e.to_string())?);
+    write_cache(&file, &(now, user_id, &inp));
+    Ok(inp)
+}
+
+/// The AniList data behind the recommendations, cached on disk. A cache older than six hours is still used straight away
+/// while a fresh copy is fetched in the background, so opening Home never waits on the network after the first time.
+async fn reco_inputs_cached(app: &tauri::AppHandle, state: &AniList, user_id: u64, recent: Vec<(u64, f32)>, refresh: bool) -> Result<(u64, koma_tracker::reco::Inputs), String> {
+    use std::sync::atomic::Ordering;
+    let file = data_dir(app).join("reco_cache.json");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let cached = read_cache(&file);
+    let recent_map: std::collections::HashMap<u64, f32> = recent.into_iter().collect();
+    let inputs = match cached {
+        Some((at, uid, mut inp)) if !refresh && uid == user_id && inp.candidates.iter().any(|c| c.trend > 0.0) && inp.candidates.iter().any(|c| c.aired > 0) => {
+            if now.saturating_sub(at) >= 6 * 3600 && !REFRESHING.swap(true, Ordering::SeqCst) {
+                let (st, rm, f) = (state.clone(), recent_map.clone(), file.clone());
+                tauri::async_runtime::spawn(async move {
+                    let _ = fetch_inputs(st, user_id, rm, f, now).await;
+                    REFRESHING.store(false, Ordering::SeqCst);
+                });
+            }
+            for s in &mut inp.seen {
+                s.recent = recent_map.get(&s.item.id).copied().unwrap_or(0.0);
+            }
+            inp
+        }
+        _ => fetch_inputs(state.clone(), user_id, recent_map, file, now).await?,
+    };
+    Ok((now, inputs))
+}
+
+pub(crate) fn signals_load(app: &tauri::AppHandle) -> koma_tracker::reco::Signals {
+    let mut s: koma_tracker::reco::Signals = std::fs::read(data_dir(app).join("reco_signals.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    s.day = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) / 86_400) as u32;
+    s
+}
+fn signals_save(app: &tauri::AppHandle, s: &koma_tracker::reco::Signals) {
+    if let Ok(b) = serde_json::to_vec(s) {
+        let _ = std::fs::write(data_dir(app).join("reco_signals.json"), b);
+    }
+}
+
+#[tauri::command]
+async fn reco(app: tauri::AppHandle, state: Tracker<'_>, user_id: u64, mode: String, recent: Vec<(u64, f32)>, refresh: bool) -> Result<Vec<koma_tracker::reco::Rec>, String> {
+    use koma_tracker::reco::{Params, apply_dislikes, next_up, recommend};
+    let (now, inputs) = reco_inputs_cached(&app, &state, user_id, recent, refresh).await?;
+    let p = Params::default();
+    let seen = apply_dislikes(&inputs.seen, &inputs.candidates, &signals_load(&app));
+    Ok(match mode.as_str() {
+        "next" => next_up(&seen, &inputs.candidates, &inputs.universe, now, 8, &p),
+        _ => recommend(&seen, &inputs.candidates, &inputs.universe, now, 24, &p),
+    })
+}
+
+/// The home feed: several shelves, each from a different source, shaped by what was dismissed, opened and left unclicked.
+#[tauri::command]
+async fn reco_feed(app: tauri::AppHandle, state: Tracker<'_>, user_id: u64, recent: Vec<(u64, f32)>, refresh: bool) -> Result<Vec<koma_tracker::reco::Shelf>, String> {
+    use koma_tracker::reco::{Params, feed};
+    let (now, inputs) = reco_inputs_cached(&app, &state, user_id, recent, refresh).await?;
+    let mut sig = signals_load(&app);
+    let shelves = feed(&inputs.seen, &inputs.candidates, &inputs.universe, now, &sig, &Params::default());
+    sig.record_shown(shelves.iter().flat_map(|s| s.items.iter().map(|r| r.item.id)));
+    signals_save(&app, &sig);
+    Ok(shelves)
+}
+
+/// "dismiss" (not interested), "open" (clicked into it) or "undo" (take a dismissal back).
+#[tauri::command]
+fn reco_feedback(app: tauri::AppHandle, id: u64, action: String) {
+    let mut sig = signals_load(&app);
+    match action.as_str() {
+        "dismiss" => {
+            if !sig.dismissed.contains(&id) {
+                sig.dismissed.push(id);
+            }
+        }
+        "undo" => sig.dismissed.retain(|x| *x != id),
+        "open" => {
+            if !sig.opened.contains(&id) {
+                sig.opened.push(id);
+            }
+        }
+        _ => return,
+    }
+    signals_save(&app, &sig);
+}
+
+/// How much you'd like each of these shows, as a match percentage on the same scale as the recommendations.
+#[tauri::command]
+async fn match_for(app: tauri::AppHandle, state: Tracker<'_>, user_id: u64, ids: Vec<u64>) -> Result<Vec<koma_tracker::reco::Match>, String> {
+    use koma_tracker::reco::{Params, apply_dislikes, match_items};
+    let (now, inputs) = reco_inputs_cached(&app, &state, user_id, vec![], false).await?;
+    let seen = apply_dislikes(&inputs.seen, &inputs.candidates, &signals_load(&app));
+    let targets = state.items_by_ids(&ids).await;
+    Ok(match_items(&seen, &inputs.candidates, &inputs.universe, &targets, now, &Params::default()))
+}
+
+/// Sets your score on AniList (0 to 100, 0 clears it).
+#[tauri::command]
+async fn rate_media(state: Tracker<'_>, media_id: u64, score: u32) -> Result<(), String> {
+    if !state.has_token() {
+        return Err("Sign in to AniList to save a score.".into());
+    }
+    state.save_score(media_id, score).await.map_err(|e| e.to_string())
+}
+
+/// Closes the mini player for good, whatever state its page is in.
+#[tauri::command]
+async fn pip_close(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("pip") {
+        w.destroy().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Koma's own picture-in-picture: a small always-on-top window that plays the same stream.
+#[tauri::command]
+async fn pip_open(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+    if let Some(w) = app.get_webview_window("pip") {
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    let w = WebviewWindowBuilder::new(&app, "pip", WebviewUrl::App("index.html".into()))
+        .title("Koma")
+        .inner_size(480.0, 270.0)
+        .min_inner_size(240.0, 135.0)
+        .decorations(false)
+        .always_on_top(true)
+        .additional_browser_args(WEBVIEW_ARGS)
+        .resizable(true)
+        .shadow(true)
+        .background_color(tauri::window::Color(0, 0, 0, 255))
+        .build()
+        .map_err(|e| e.to_string())?;
+    // bottom-right corner of the screen the app is on
+    if let Some(m) = app.get_webview_window("main").and_then(|m| m.current_monitor().ok().flatten()) {
+        let (sw, sh, sx, sy) = (m.size().width as f64, m.size().height as f64, m.position().x as f64, m.position().y as f64);
+        let k = m.scale_factor();
+        let _ = w.set_position(tauri::PhysicalPosition::new((sx + sw - (480.0 * k) - 24.0 * k) as i32, (sy + sh - (270.0 * k) - 64.0 * k) as i32));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn app_info() -> koma_core::AppInfo {
+    koma_core::app_info()
+}
+
+#[tauri::command]
+async fn search(state: Tracker<'_>, query: String, kind: MediaKind) -> Result<Vec<Media>, String> {
+    state.search(&query, kind).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trending(state: Tracker<'_>, kind: MediaKind) -> Result<Vec<Media>, String> {
+    state.trending(kind).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn person_page(state: Tracker<'_>, kind: String, id: u64) -> Result<koma_tracker::Credits, String> {
+    state.credits(&kind, id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn media_detail(state: Tracker<'_>, id: u64) -> Result<MediaDetail, String> {
+    state.detail(id).await.map_err(|e| e.to_string())
+}
+
+/// Returns the signed-in user if a saved token still works, otherwise None.
+#[tauri::command]
+async fn session(state: Tracker<'_>, db: Db<'_>) -> Result<Option<Viewer>, String> {
+    if !state.has_token() {
+        return Ok(None);
+    }
+    match state.viewer().await {
+        Ok(v) => Ok(Some(v)),
+        Err(_) => {
+            state.set_token(None);
+            let _ = db.remove("token");
+            Ok(None)
+        }
+    }
+}
+
+#[tauri::command]
+async fn login(app: tauri::AppHandle, state: Tracker<'_>, db: Db<'_>) -> Result<Viewer, String> {
+    let wait = tauri::async_runtime::spawn_blocking(|| {
+        oauth::wait_for_token(oauth::PORT, Duration::from_secs(180))
+    });
+    app.opener()
+        .open_url(oauth::auth_url(), None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let token = wait.await.map_err(|e| e.to_string())??;
+    state.set_token(Some(token.clone()));
+    match state.viewer().await {
+        Ok(v) => {
+            db.set("token", &token).map_err(|e| e.to_string())?;
+            Ok(v)
+        }
+        Err(e) => {
+            state.set_token(None);
+            Err(e.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+fn logout(state: Tracker<'_>, db: Db<'_>) -> Result<(), String> {
+    state.set_token(None);
+    db.remove("token").map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn my_lists(
+    state: Tracker<'_>,
+    user_id: u64,
+    kind: MediaKind,
+) -> Result<Vec<ListEntry>, String> {
+    state.lists(user_id, kind).await.map_err(|e| e.to_string())
+}
+
+/// Saves locally first (works offline), then pushes to AniList when signed in.
+#[tauri::command]
+async fn sync_progress(
+    state: Tracker<'_>,
+    db: Db<'_>,
+    media_id: u64,
+    number: u32,
+    status: Option<String>,
+) -> Result<(), String> {
+    db.save_progress(&Progress {
+        media_id,
+        number: number as f32,
+        position: 0.0,
+    })
+    .map_err(|e| e.to_string())?;
+    if state.has_token() {
+        state
+            .save_progress(media_id, number, status.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize, Clone)]
+struct Skip {
+    kind: String,
+    start: f64,
+    end: f64,
+}
+
+/// Looks up the MyAnimeList id for an AniList id (ani.zip keeps the mapping), for titles the tracker doesn't link itself.
+async fn mal_for(anilist_id: u64) -> Option<u64> {
+    let url = format!("https://api.ani.zip/mappings?anilist_id={anilist_id}");
+    let v = reqwest::Client::new()
+        .get(url)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?
+        .json::<serde_json::Value>()
+        .await
+        .ok()?;
+    v["mappings"]["mal_id"].as_u64()
+}
+
+async fn aniskip(mal_id: u64, episode: u32, length: f64) -> Vec<Skip> {
+    let types = "types=op&types=ed&types=recap&types=mixed-op&types=mixed-ed";
+    let tries: &[f64] = if length > 0.0 { &[length, 0.0] } else { &[0.0] };
+    for &len in tries {
+        // AniSkip matches times to the cut of the episode, so the real length gives the best match
+        let url = format!(
+            "https://api.aniskip.com/v2/skip-times/{mal_id}/{episode}?{types}&episodeLength={}",
+            len.round() as u64
+        );
+        let Ok(r) = reqwest::Client::new()
+            .get(url)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(v) = r.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let found: Vec<Skip> = v["results"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| {
+                        Some(Skip {
+                            kind: x["skipType"].as_str()?.to_owned(),
+                            start: x["interval"]["startTime"].as_f64()?,
+                            end: x["interval"]["endTime"].as_f64()?,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    vec![]
+}
+
+/// Skip times from the online databases. Empty when nobody knows them (the player then falls back to what the
+/// source itself reports, an estimate from earlier episodes, and a manual skip).
+#[tauri::command]
+async fn skip_times(anilist_id: u64, mal_id: Option<u64>, episode: u32, length: f64) -> Vec<Skip> {
+    let mal = match mal_id {
+        Some(m) => Some(m),
+        None if anilist_id != 0 => mal_for(anilist_id).await,
+        None => None,
+    };
+    match mal {
+        Some(m) => aniskip(m, episode, length).await,
+        None => vec![],
+    }
+}
+
+#[tauri::command]
+fn open_folder(app: tauri::AppHandle, db: Db<'_>, which: String) -> Result<(), String> {
+    let path = match which.as_str() {
+        "downloads" => downloads::root(&app, &db),
+        _ => data_dir(&app),
+    };
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(path.to_string_lossy(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn downloads_dir(app: tauri::AppHandle, db: Db<'_>) -> String {
+    downloads::root(&app, &db).to_string_lossy().into_owned()
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Write panics to crash.log in the app data folder so a bug report has something to attach.
+fn install_crash_log() {
+    let dir =
+        std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("app.koma.desktop"));
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!("{info}");
+        if let Some(d) = &dir {
+            let _ = std::fs::create_dir_all(d);
+            let line = format!(
+                "[{:?}] {info}
+",
+                std::time::SystemTime::now()
+            );
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(d.join("crash.log"))
+                .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        }
+    }));
+}
+
+pub fn run() {
+    install_crash_log();
+    let http = reqwest::Client::builder()
+    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36")
+    .timeout(Duration::from_secs(30))
+    .build()
+    .expect("http client");
+    // the player's stream proxy re-checks every redirect, so a stream can't bounce into a local service
+    let stream_http = reqwest::Client::builder()
+    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36")
+    .connect_timeout(Duration::from_secs(15))
+    .timeout(Duration::from_secs(60))
+    .redirect(reqwest::redirect::Policy::custom(|a| {
+      if a.previous().len() < 8 && koma_ext::net::check_url_app(a.url().as_str(), koma_ext::net::NetPolicy::app()).is_ok() { a.follow() } else { a.stop() }
+    }))
+    .build()
+    .expect("stream client");
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        // size, position and maximised state come back next launch (not for the mini player, which always opens in its corner)
+        .plugin(tauri_plugin_window_state::Builder::default().with_denylist(&["pip"]).build())
+        .plugin(tauri_plugin_notification::init())
+        .manage(AniList::new())
+        .manage(sources::Registry::default())
+        .manage(player::Player::default())
+        .manage(downloads::Jobs::default())
+        .manage(std::sync::Arc::new(torrent::Torrents::default()))
+        .manage(std::sync::Arc::new(transcode::Transcodes::default()))
+        .register_asynchronous_uri_scheme_protocol("kimg", move |ctx, request, responder| {
+            let dir = ctx
+                .app_handle()
+                .path()
+                .app_cache_dir()
+                .unwrap_or_default()
+                .join("img");
+            let http = http.clone();
+            let path = request.uri().path().to_owned();
+            let query = request.uri().query().unwrap_or("").to_owned();
+            tauri::async_runtime::spawn(async move {
+                responder.respond(media::serve_remote(dir, http, path, query).await);
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("klocal", move |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let path = request.uri().path().to_owned();
+            let range = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            tauri::async_runtime::spawn(async move {
+                let root = downloads::root(&app, &app.state::<Store>());
+                responder.respond(media::serve_local(root, path, range).await);
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("ktrans", move |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let path = request.uri().path().to_owned();
+            let range = request.headers().get("range").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            tauri::async_runtime::spawn(async move {
+                responder.respond(media::serve_local(transcode::dir(&app), path, range).await);
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("kstream", move |_ctx, request, responder| {
+            let http = stream_http.clone();
+            let method = request.method().as_str().to_owned();
+            let path = request.uri().path().to_owned();
+            let query = request.uri().query().unwrap_or("").to_owned();
+            let range = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            tauri::async_runtime::spawn(async move {
+                responder.respond(media::serve_stream(http, method, path, query, range).await);
+            });
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_info,
+            pip_open,
+            reco,
+            reco_feed,
+            reco_feedback,
+            match_for,
+            rate_media,
+            pip_close,
+            search,
+            trending,
+            media_detail,
+            person_page,
+            session,
+            login,
+            logout,
+            my_lists,
+            sync_progress,
+            skip_times,
+            open_folder,
+            downloads_dir,
+            sources::stremio_add,
+            sources::torrent_open,
+            sources::torrent_progress,
+            sources::torrent_stop,
+            sources::repo_list,
+            sources::repo_add,
+            sources::repo_browse,
+            sources::repo_remove,
+            sources::ext_install,
+            sources::ext_list,
+            sources::ext_remove,
+            sources::src_popular,
+            sources::src_latest,
+            sources::src_search,
+            sources::src_detail,
+            sources::src_videos,
+            sources::src_pages,
+            sources::src_prefs,
+            sources::src_pref_set,
+            sources::link_get,
+            sources::link_set,
+            sources::link_clear,
+            sources::setting_get,
+            sources::setting_set,
+            sources::engine_status,
+            sources::engine_setup,
+            player::mpv_available,
+            player::resume_get,
+            player::resume_set,
+            player::resume_clear,
+            player::play,
+            downloads::download_start,
+            downloads::download_list,
+            downloads::download_cancel,
+            downloads::download_remove,
+            downloads::download_files,
+            downloads::download_subs,
+            downloads::save_screenshot,
+            transcode::transcode_open,
+            transcode::transcode_stop,
+            release::browse_season,
+            release::browse_recent,
+            release::browse_schedule,
+            release::card_info,
+            release::watch_add,
+            release::auto_follow,
+            release::watch_remove,
+            release::watch_get,
+            release::watch_list,
+            release::watch_check_now,
+            release::notes_list,
+            release::notes_seen,
+            release::notes_clear,
+            cinema::film_browse,
+            cinema::film_detail,
+            cinema::film_set,
+            cinema::film_log,
+            cinema::film_diary,
+            cinema::film_diary_remove,
+            cinema::film_shelf,
+            cinema::film_stats,
+            cinema::film_lists,
+            cinema::film_list_items,
+            cinema::film_list_create,
+            cinema::film_list_edit,
+            cinema::film_list_toggle,
+            cinema::film_in_lists,
+            cinema::film_lb_sync,
+            cinema::film_lb_forget,
+            cinema::film_export,
+            cinema::film_export_save,
+            cinema::film_import,
+        ])
+        .setup(|app| {
+            transcode::clean(app.handle());
+            let dir = data_dir(app.handle());
+            std::fs::create_dir_all(&dir)?;
+            let store = Store::open(&dir.join("koma.db"))?;
+            if let Ok(Some(t)) = store.get("token") {
+                app.state::<AniList>().set_token(Some(t));
+            }
+            app.manage(store);
+            let eng_dir = std::env::var_os("KOMA_ENGINE_DIR")
+                .filter(|_| cfg!(debug_assertions))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| dir.join("engine"));
+            let eng = engine::Engine::new(eng_dir);
+            let reaper = eng.clone();
+            tauri::async_runtime::spawn(async move {
+                reaper.reap_stale().await;
+            });
+            app.manage(eng);
+            release::start_watcher(app.handle().clone());
+            if cfg!(debug_assertions) {
+                app.handle().plugin(
+                    tauri_plugin_log::Builder::default()
+                        .level(log::LevelFilter::Info)
+                        .build(),
+                )?;
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<std::sync::Arc<engine::Engine>>().kill_now();
+            }
+        });
+}

@@ -1,0 +1,419 @@
+import { ScrollView, LineEdit } from "std-widgets.slint";
+
+export global Theme {
+    out property <color> shell: #060b0c;
+    out property <color> rail: #0c1517;
+    out property <color> bg: #0f1b1d;
+    out property <color> panel: #15262a;
+    out property <color> panel2: #1d3237;
+    out property <color> text: #ecf4f5;
+    out property <color> dim: #a3b8bc;
+    out property <color> faint: #70878c;
+    out property <color> accent: #45dcdc;
+    out property <color> on-accent: #062a2a;
+    out property <length> card: 10px;
+}
+
+export struct Card {
+    title: string,
+    caption: string,
+    image: image,
+    has-image: bool,
+    progress: float,
+    id: int,
+}
+
+export struct Row { name: string, sub: string }
+export struct Page { image: image, ready: bool, ratio: float }
+
+component Poster inherits Rectangle {
+    in property <Card> card;
+    in property <length> w: 168px;
+    callback clicked();
+    width: w + 24px;
+    height: w * 1.5 + 24px + 54px;
+    background: ta.has-hover ? Theme.panel2 : Theme.panel.with-alpha(0.55);
+    border-radius: Theme.card;
+    animate background { duration: 160ms; }
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Rectangle {
+            height: w * 1.5;
+            border-radius: 6px;
+            background: Theme.panel2;
+            clip: true;
+            if card.has-image: Image {
+                source: card.image;
+                width: 100%;
+                height: 100%;
+                image-fit: cover;
+            }
+            Rectangle {
+                x: parent.width - 52px;
+                y: parent.height - (ta.has-hover ? 52px : 40px);
+                width: 44px;
+                height: 44px;
+                border-radius: 22px;
+                background: Theme.accent;
+                opacity: ta.has-hover ? 1 : 0;
+                animate opacity, y { duration: 180ms; easing: ease-out; }
+                Text { text: "▶"; color: Theme.on-accent; font-size: 16px; }
+            }
+        }
+        Text {
+            text: card.title;
+            color: Theme.text;
+            font-size: 14px;
+            font-weight: 700;
+            overflow: elide;
+            wrap: word-wrap;
+            max-height: 38px;
+        }
+        Text { text: card.caption; color: Theme.dim; font-size: 12px; overflow: elide; }
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+    height: 40px;
+    border-radius: 8px;
+    background: active ? Theme.panel : transparent;
+    ta := TouchArea { clicked => { root.clicked(); } }
+    Text {
+        x: 16px;
+        text: label;
+        color: active || ta.has-hover ? Theme.text : Theme.dim;
+        font-size: 15px;
+        font-weight: 700;
+        vertical-alignment: center;
+    }
+}
+
+component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    callback clicked();
+    height: 32px;
+    width: t.preferred-width + 32px;
+    border-radius: 16px;
+    background: on ? Theme.text : (ta.has-hover ? Theme.panel2.brighter(0.15) : Theme.panel2);
+    ta := TouchArea { clicked => { root.clicked(); } }
+    t := Text { text: label; color: on ? Theme.bg : Theme.text; font-size: 13px; font-weight: 700; }
+}
+
+component Shelf inherits VerticalLayout {
+    in property <string> title;
+    in property <[Card]> cards;
+    callback open(int);
+    spacing: 8px;
+    Text { text: title; color: Theme.text; font-size: 22px; font-weight: 800; }
+    Flickable {
+        height: 168px * 1.5 + 24px + 54px + 6px;
+        content-width: cards.length * (168px + 24px + 12px);
+        for c[i] in cards: Poster {
+            x: i * (168px + 24px + 12px);
+            card: c;
+            clicked => { root.open(c.id); }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Koma";
+    background: Theme.shell;
+    min-width: 900px;
+    min-height: 600px;
+    preferred-width: 1280px;
+    preferred-height: 820px;
+
+    in property <string> user-name;
+    in property <string> hero-title;
+    in property <string> hero-caption;
+    in property <image> hero-image;
+    in property <bool> hero-has-image;
+    in property <[Card]> trending;
+    in property <[Card]> continue-list;
+    in property <[Card]> library;
+    in property <string> status-text;
+    in-out property <int> page: 0;
+    in-out property <string> lib-status: "CURRENT";
+    in-out property <string> lib-kind: "anime";
+    callback library-kind(string);
+    in property <string> browse-kind: "anime";
+    in property <[string]> browse-sources;
+    in-out property <int> browse-source: 0;
+    in property <[Card]> browse-results;
+    in property <string> browse-note;
+    in property <bool> browse-busy;
+    callback browse-set-kind(string);
+    callback browse-pick(int);
+    callback browse-search(string);
+    callback browse-open(int);
+    in-out property <bool> detail-open: false;
+    in property <string> detail-title;
+    in property <string> detail-desc;
+    in property <image> detail-image;
+    in property <bool> detail-has-image;
+    in property <[Row]> detail-rows;
+    in property <string> detail-note;
+    in property <string> detail-kind;
+    callback detail-close();
+    callback detail-chapter(int);
+    in-out property <bool> reader-open: false;
+    in property <[Page]> reader-pages;
+    in property <string> reader-note;
+    callback reader-close();
+    property <int> cols: max(1, floor((root.width - 232px - 16px - 56px) / 204px));
+    callback navigate(int);
+    callback library-status(string);
+    callback open(int);
+
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 8px;
+
+        Rectangle {
+            width: 232px;
+            background: Theme.rail;
+            border-radius: 12px;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 2px;
+                Text { text: "KOMA"; color: Theme.accent; font-size: 15px; font-weight: 800; height: 40px; vertical-alignment: center; horizontal-stretch: 0; }
+                NavItem { label: "Home"; active: page == 0; clicked => { page = 0; navigate(0); } }
+                NavItem { label: "Library"; active: page == 1; clicked => { page = 1; navigate(1); } }
+                NavItem { label: "Browse"; active: page == 2; clicked => { page = 2; navigate(2); } }
+                NavItem { label: "Discover"; active: page == 3; clicked => { page = 3; navigate(3); } }
+                NavItem { label: "Films"; active: page == 4; clicked => { page = 4; navigate(4); } }
+                NavItem { label: "Downloads"; active: page == 5; clicked => { page = 5; navigate(5); } }
+                NavItem { label: "Settings"; active: page == 6; clicked => { page = 6; navigate(6); } }
+                Rectangle { vertical-stretch: 1; }
+                Text { text: user-name; color: Theme.dim; font-size: 13px; height: 32px; vertical-alignment: center; }
+            }
+        }
+
+        Rectangle {
+            background: @linear-gradient(180deg, #14393c 0%, Theme.bg 40%);
+            border-radius: 12px;
+            clip: true;
+
+            if page == 0: ScrollView {
+                VerticalLayout {
+                    padding: 28px;
+                    spacing: 22px;
+                    alignment: start;
+                    Text {
+                        text: user-name == "" ? "Welcome" : "Welcome back, " + user-name;
+                        color: Theme.text; font-size: 30px; font-weight: 800;
+                    }
+                    Rectangle {
+                        height: 280px;
+                        border-radius: 14px;
+                        background: Theme.panel;
+                        clip: true;
+                        if hero-has-image: Image {
+                            source: hero-image;
+                            width: 100%; height: 100%;
+                            image-fit: cover;
+                            opacity: 0.35;
+                        }
+                        Rectangle { background: @linear-gradient(0deg, Theme.bg.with-alpha(0.9) 0%, transparent 70%); }
+                        HorizontalLayout {
+                            padding: 32px;
+                            spacing: 28px;
+                            alignment: start;
+                            if hero-has-image: Rectangle {
+                                width: 170px;
+                                border-radius: 8px;
+                                clip: true;
+                                Image { source: hero-image; width: 100%; height: 100%; image-fit: cover; }
+                            }
+                            VerticalLayout {
+                                alignment: end;
+                                spacing: 10px;
+                                Text { text: "TRENDING NOW"; color: Theme.accent; font-size: 12px; font-weight: 700; }
+                                Text { text: hero-title; color: Theme.text; font-size: 40px; font-weight: 800; wrap: word-wrap; }
+                                Rectangle {
+                                    width: 52px; height: 52px; border-radius: 26px; background: Theme.accent;
+                                    Text { text: "▶"; color: Theme.on-accent; font-size: 20px; }
+                                }
+                            }
+                        }
+                    }
+                    if continue-list.length > 0: Shelf { title: "Continue"; cards: continue-list; open(id) => { root.open(id); } }
+                    Shelf { title: "Trending anime"; cards: trending; open(id) => { root.open(id); } }
+                }
+            }
+
+            if page == 1: ScrollView {
+                VerticalLayout {
+                    padding: 28px;
+                    spacing: 16px;
+                    alignment: start;
+                    Text { text: "Library"; color: Theme.text; font-size: 30px; font-weight: 800; }
+                    HorizontalLayout {
+                        spacing: 24px;
+                        alignment: start;
+                        for k in [{ id: "anime", label: "Anime" }, { id: "manga", label: "Manga" }]: Rectangle {
+                            height: 40px;
+                            width: kt.preferred-width;
+                            kt := Text { text: k.label; font-size: 20px; font-weight: 800; color: lib-kind == k.id ? Theme.text : Theme.faint; vertical-alignment: center; }
+                            Rectangle { y: parent.height - 3px; height: 3px; background: lib-kind == k.id ? Theme.accent : transparent; }
+                            TouchArea { clicked => { library-kind(k.id); } }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Chip { label: "Current"; on: lib-status == "CURRENT"; clicked => { library-status("CURRENT"); } }
+                        Chip { label: "Planning"; on: lib-status == "PLANNING"; clicked => { library-status("PLANNING"); } }
+                        Chip { label: "Completed"; on: lib-status == "COMPLETED"; clicked => { library-status("COMPLETED"); } }
+                        Chip { label: "Paused"; on: lib-status == "PAUSED"; clicked => { library-status("PAUSED"); } }
+                        Chip { label: "Dropped"; on: lib-status == "DROPPED"; clicked => { library-status("DROPPED"); } }
+                    }
+                    Rectangle {
+                        height: ceil(library.length / cols) * (168px * 1.5 + 24px + 54px + 12px);
+                        for c[i] in library: Poster {
+                            x: mod(i, cols) * (168px + 24px + 12px);
+                            y: floor(i / cols) * (168px * 1.5 + 24px + 54px + 12px);
+                            card: c;
+                            clicked => { root.open(c.id); }
+                        }
+                    }
+                }
+            }
+
+            if page == 2: ScrollView {
+                VerticalLayout {
+                    padding: 28px;
+                    spacing: 16px;
+                    alignment: start;
+                    Text { text: "Browse"; color: Theme.text; font-size: 30px; font-weight: 800; }
+                    HorizontalLayout {
+                        spacing: 24px;
+                        alignment: start;
+                        for k in [{ id: "anime", label: "Anime" }, { id: "manga", label: "Manga" }]: Rectangle {
+                            height: 40px;
+                            width: bt.preferred-width;
+                            bt := Text { text: k.label; font-size: 20px; font-weight: 800; color: browse-kind == k.id ? Theme.text : Theme.faint; vertical-alignment: center; }
+                            Rectangle { y: parent.height - 3px; height: 3px; background: browse-kind == k.id ? Theme.accent : transparent; }
+                            TouchArea { clicked => { browse-set-kind(k.id); } }
+                        }
+                    }
+                    Flickable {
+                        height: 36px;
+                        content-width: browse-sources.length * 150px;
+                        for n[i] in browse-sources: Chip {
+                            x: i * 150px;
+                            label: n;
+                            on: browse-source == i;
+                            clicked => { browse-source = i; browse-pick(i); }
+                        }
+                    }
+                    search := LineEdit {
+                        placeholder-text: "Search this source";
+                        font-size: 15px;
+                        height: 40px;
+                        accepted(t) => { browse-search(t); }
+                    }
+                    Text { text: browse-busy ? "Searching…" : browse-note; color: Theme.dim; font-size: 14px; }
+                    Rectangle {
+                        height: ceil(browse-results.length / cols) * (168px * 1.5 + 24px + 54px + 12px);
+                        for c[i] in browse-results: Poster {
+                            x: mod(i, cols) * (168px + 24px + 12px);
+                            y: floor(i / cols) * (168px * 1.5 + 24px + 54px + 12px);
+                            card: c;
+                            clicked => { browse-open(c.id); }
+                        }
+                    }
+                }
+            }
+
+            if page > 2: Rectangle {
+                Text {
+                    text: "This screen is next in the native rebuild.";
+                    color: Theme.dim; font-size: 16px;
+                }
+            }
+
+            if detail-open: Rectangle {
+                background: Theme.bg;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 28px;
+                        spacing: 18px;
+                        alignment: start;
+                        Rectangle {
+                            width: 90px; height: 36px; border-radius: 18px;
+                            background: bk.has-hover ? Theme.panel2 : Theme.panel;
+                            bk := TouchArea { clicked => { detail-close(); } }
+                            Text { text: "‹  Back"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                        }
+                        HorizontalLayout {
+                            spacing: 24px;
+                            alignment: start;
+                            if detail-has-image: Rectangle {
+                                width: 180px; height: 270px; border-radius: 8px; clip: true; background: Theme.panel2;
+                                Image { source: detail-image; width: 100%; height: 100%; image-fit: cover; }
+                            }
+                            VerticalLayout {
+                                spacing: 10px;
+                                alignment: start;
+                                Text { text: detail-title; color: Theme.text; font-size: 34px; font-weight: 800; wrap: word-wrap; }
+                                Text { text: detail-desc; color: Theme.dim; font-size: 14px; wrap: word-wrap; max-height: 150px; overflow: elide; }
+                                Text { text: detail-note; color: Theme.accent; font-size: 13px; }
+                            }
+                        }
+                        Text { text: detail-kind == "anime" ? "Episodes" : "Chapters"; color: Theme.text; font-size: 22px; font-weight: 800; }
+                        for r[i] in detail-rows: Rectangle {
+                            height: 46px;
+                            border-radius: 8px;
+                            background: rt.has-hover ? Theme.panel2 : Theme.panel.with-alpha(0.55);
+                            rt := TouchArea { clicked => { detail-chapter(i); } }
+                            HorizontalLayout {
+                                padding-left: 16px; padding-right: 16px; spacing: 12px;
+                                Text { text: r.name; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                Text { text: r.sub; color: Theme.faint; font-size: 12px; vertical-alignment: center; }
+                                Text { text: detail-kind == "anime" ? "▶" : "Read"; color: Theme.accent; font-size: 13px; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if reader-open: Rectangle {
+                background: #000000;
+                ScrollView {
+                    VerticalLayout {
+                        alignment: start;
+                        for p in reader-pages: Rectangle {
+                            height: (min(900px, root.width - 232px - 40px)) * p.ratio;
+                            Image {
+                                source: p.image;
+                                width: min(900px, parent.width);
+                                x: (parent.width - self.width) / 2;
+                                height: 100%;
+                                image-fit: fill;
+                            }
+                        }
+                        Text { text: reader-note; color: Theme.dim; font-size: 13px; horizontal-alignment: center; height: 48px; }
+                    }
+                }
+                Rectangle {
+                    x: 16px; y: 16px; width: 90px; height: 36px; border-radius: 18px;
+                    background: rb.has-hover ? Theme.panel2 : Theme.panel;
+                    rb := TouchArea { clicked => { reader-close(); } }
+                    Text { text: "✕  Close"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                }
+            }
+
+            Text { x: 28px; y: parent.height - 28px; text: status-text; color: Theme.faint; font-size: 12px; }
+        }
+    }
+}

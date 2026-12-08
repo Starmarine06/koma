@@ -1,0 +1,21 @@
+[package]
+name = "koma-engine"
+version.workspace = true
+edition.workspace = true
+description = "Extension engine, Stremio addons and torrent streaming, shared by every Koma front end"
+
+[dependencies]
+koma-core = { path = "../core" }
+koma-ext = { path = "../ext" }
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+reqwest = { version = "0.13.5", features = ["multipart", "json", "stream"] }
+urlencoding = "2.1.3"
+tokio = { version = "1.54.1", features = ["rt", "time", "process", "io-util", "net", "fs", "macros", "sync"] }
+async-trait = "0.1.92"
+include_dir = "0.7.4"
+sha2 = "0.11.3"
+hex = "0.4.3"
+zip = "9.9.0"
+futures-util = "0.3.34"
+librqbit = "9.1.0"
