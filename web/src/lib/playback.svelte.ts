@@ -135,7 +135,13 @@ export async function markWatched(c: Ctx, number: number) {
   const have = entryFor(c.media.id, c.media.kind)?.progress ?? 0
   if (number <= have) return
   try {
-    await setProgress(c.media, number, c.total)
+    // the last episode is what triggers "completed" and the score prompt, so the total has to be known: ask the list, then AniList
+    let total = c.total ?? entryFor(c.media.id, c.media.kind)?.total ?? null
+    if (total === null) {
+      const md = await api.mediaDetail(c.media.id).catch(() => null)
+      total = (c.media.kind === 'anime' ? md?.episodes : md?.chapters) ?? null
+    }
+    await setProgress(c.media, number, total)
     toast(`Episode ${number} marked watched on AniList`, 'ok')
     // a couple of episodes into a show that is still airing: follow it, so each new episode gets a reminder
     if (c.media.kind === 'anime' && number >= 2) {

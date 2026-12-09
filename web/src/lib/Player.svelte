@@ -368,7 +368,7 @@
   })
   $effect(() => {
     // counts as watched once the ending credits start (or at 85%, whichever comes first, but never before 60%)
-    if (!watchedMarked && duration > 60 && time >= Math.max(duration * 0.6, Math.min(duration * 0.85, endsAt)) && !player.local) {
+    if (!watchedMarked && duration > 60 && time >= Math.max(duration * 0.6, Math.min(duration * 0.85, endsAt))) {
       watchedMarked = true
       markWatched(ctx, number)
     }
