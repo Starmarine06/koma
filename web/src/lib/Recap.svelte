@@ -3,7 +3,8 @@
   import Icon from './Icon.svelte'
   import { session } from './session.svelte'
   import { activity } from './activity.svelte'
-  import { buildRecap, yearsWith, monthName, type RawEntry, type Recap } from './recap'
+  import { buildRecap, yearsWith, monthName, slideList, type RawEntry, type Recap } from './recap'
+  import { preload, renderSummary, renderStories } from './recapcanvas'
   import { toast } from './toast.svelte'
   import { errText } from './util'
   import { onMount } from 'svelte'
@@ -54,19 +55,7 @@
   const daysToOpen = $derived(Math.max(1, Math.ceil((new Date(year, 11, 1).getTime() - today.getTime()) / 86_400_000)))
   const r = $derived<Recap>(buildRecap(year, entries, $state.snapshot(activity.items)))
 
-  type Slide = { id: string; tone: number }
-  const slides = $derived.by((): Slide[] => {
-    if (r.empty) return []
-    const s: Slide[] = [{ id: 'intro', tone: 0 }, { id: 'hours', tone: 1 }]
-    if (r.topShows.length) s.push({ id: 'top', tone: 2 }, { id: 'list', tone: 3 })
-    if (r.genres.length) s.push({ id: 'genres', tone: 4 })
-    if (r.busiestMonth !== null) s.push({ id: 'months', tone: 5 })
-    if (r.busiestDay) s.push({ id: 'day', tone: 6 })
-    if (r.studios.length) s.push({ id: 'studio', tone: 2 })
-    if (r.chapters > 0) s.push({ id: 'manga', tone: 3 })
-    s.push({ id: 'persona', tone: 1 }, { id: 'share', tone: 0 })
-    return s
-  })
+  const slides = $derived(slideList(r))
 
   const SLIDE_MS = 7000
   let timer: number | undefined
@@ -103,140 +92,70 @@
     ? `${fmt(r.logged)} of ${fmt(r.logged + r.estimated)} counted by Koma as you watched; the rest comes from the dates on your AniList.`
     : '')
 
-  // ---- share card: a manga page, drawn on a canvas ----
-  const INK = '#15110f', PAPER = '#f5f0e6'
-  const DISPLAY = 'Impact, "Arial Black", system-ui, sans-serif'
-  function drawCard(): HTMLCanvasElement {
-    const W = 1080, H = 1350, B = 10 // page size and panel border
-    const c = document.createElement('canvas')
-    c.width = W; c.height = H
-    const g = c.getContext('2d')!
-    const css = getComputedStyle(document.documentElement)
-    const hue = Number(css.getPropertyValue('--hue')) || 195
-    const spot = `oklch(0.84 0.15 ${hue})`
-    const spot2 = `oklch(0.8 0.16 ${(hue + 150) % 360})`
-
-    const fit = (text: string, max: number, size: number, weight = '', family = DISPLAY) => {
-      let s = size
-      g.font = `${weight} ${s}px ${family}`
-      while (g.measureText(text).width > max && s > 14) { s -= 2; g.font = `${weight} ${s}px ${family}` }
-      return s
-    }
-    const panel = (x: number, y: number, w: number, h: number, fill = PAPER, skew = 0) => {
-      g.save()
-      g.beginPath()
-      g.moveTo(x + skew, y); g.lineTo(x + w, y); g.lineTo(x + w - skew, y + h); g.lineTo(x, y + h); g.closePath()
-      g.fillStyle = fill; g.fill()
-      g.lineWidth = B; g.strokeStyle = INK; g.lineJoin = 'miter'; g.stroke()
-      g.restore()
-    }
-    const dots = (x: number, y: number, w: number, h: number, step = 14, r = 3.2, fade: 'right' | 'bottom' | 'none' = 'none') => {
-      g.save(); g.beginPath(); g.rect(x, y, w, h); g.clip(); g.fillStyle = INK
-      for (let yy = y, row = 0; yy < y + h; yy += step, row++) {
-        for (let xx = x + (row % 2 ? step / 2 : 0); xx < x + w; xx += step) {
-          const t = fade === 'right' ? (xx - x) / w : fade === 'bottom' ? (yy - y) / h : 0.5
-          const rr = r * (fade === 'none' ? 1 : 0.15 + t)
-          g.beginPath(); g.arc(xx, yy, rr, 0, Math.PI * 2); g.fill()
-        }
-      }
-      g.restore()
-    }
-    const burst = (cx: number, cy: number, x: number, y: number, w: number, h: number, rays = 70) => {
-      g.save(); g.beginPath(); g.rect(x, y, w, h); g.clip(); g.fillStyle = INK
-      for (let i = 0; i < rays; i++) {
-        const a = (i / rays) * Math.PI * 2, d = Math.PI / rays * 0.55
-        g.beginPath(); g.moveTo(cx + Math.cos(a - d) * 900, cy + Math.sin(a - d) * 900); g.lineTo(cx + Math.cos(a + d) * 900, cy + Math.sin(a + d) * 900)
-        g.lineTo(cx + Math.cos(a) * 190, cy + Math.sin(a) * 190); g.closePath(); g.fill()
-      }
-      g.restore()
-    }
-    const text = (t: string, x: number, y: number, size: number, color = INK, weight = '', family = DISPLAY, align: CanvasTextAlign = 'left') => {
-      g.font = `${weight} ${size}px ${family}`; g.fillStyle = color; g.textAlign = align; g.fillText(t, x, y)
-    }
-    const outlined = (t: string, x: number, y: number, size: number, fill: string, align: CanvasTextAlign = 'left') => {
-      g.font = `${size}px ${DISPLAY}`; g.textAlign = align; g.lineJoin = 'round'
-      g.lineWidth = size * 0.16; g.strokeStyle = INK; g.strokeText(t, x, y); g.fillStyle = fill; g.fillText(t, x, y)
-    }
-
-    g.fillStyle = PAPER; g.fillRect(0, 0, W, H)
-    const M = 36 // page margin, then 18px gutters
-
-    // panel 1: the big number, with a speed-line burst
-    panel(M, M, W - 2 * M, 470, PAPER)
-    burst(W * 0.5, M + 250, M + B / 2, M + B / 2, W - 2 * M - B, 470 - B, 64)
-    g.save(); g.beginPath(); g.ellipse(W / 2, M + 250, 360, 190, 0, 0, Math.PI * 2); g.fillStyle = PAPER; g.fill(); g.restore()
-    const hrs = fmt(Math.round(r.hours))
-    const s1 = fit(hrs, 520, 270)
-    outlined(hrs, W / 2, M + 330, s1, spot, 'center')
-    text(`HOURS OF ANIME IN ${r.year}`, W / 2, M + 395, 40, INK, '', DISPLAY, 'center')
-    g.save(); g.translate(W - M - 120, M + 90); g.rotate(0.2); outlined('DON!', 0, 0, 88, spot2, 'center'); g.restore()
-    // caption box
-    g.fillStyle = PAPER; g.fillRect(M + 24, M + 24, 330, 56); g.lineWidth = 6; g.strokeStyle = INK; g.strokeRect(M + 24, M + 24, 330, 56)
-    text('KOMA RECAP', M + 44, M + 64, 34)
-
-    // panel 2: the top five as slanted strips
-    const y2 = M + 470 + 18
-    panel(M, y2, W - 2 * M, 440, PAPER)
-    dots(M + B / 2, y2 + B / 2, W - 2 * M - B, 440 - B, 16, 3, 'right')
-    r.topShows.slice(0, 5).forEach((t, i) => {
-      const sy = y2 + 24 + i * 80
-      panel(M + 28, sy, W - 2 * M - 56, 64, PAPER, 14)
-      g.fillStyle = i === 0 ? spot : INK
-      g.fillRect(M + 28 + 6, sy + 5, 64, 54)
-      text(String(i + 1), M + 28 + 38, sy + 46, 44, i === 0 ? INK : PAPER, '', DISPLAY, 'center')
-      const label = t.title
-      const fs = fit(label, W - 2 * M - 56 - 200, 34, 'bold', 'system-ui, sans-serif')
-      text(label, M + 28 + 90, sy + 43, fs, INK, 'bold', 'system-ui, sans-serif')
-      text(`${fmt(Math.round(t.minutes / 60))}H`, W - M - 28 - 22, sy + 43, 32, INK, '', DISPLAY, 'right')
-    })
-
-    // panel 3 and 4: favourite genre, and who you are
-    const y3 = y2 + 440 + 18
-    const h3 = H - M - y3
-    const wL = (W - 2 * M - 18) * 0.46
-    panel(M, y3, wL, h3, spot)
-    text('TOP GENRE', M + 28, y3 + 52, 34)
-    const gname = (r.genres[0]?.name ?? 'Everything').toUpperCase()
-    const gs = fit(gname, wL - 56, 84)
-    text(gname, M + 28, y3 + 150, gs)
-    text(`${r.genres[0] ? Math.round(r.genres[0].share * 100) : 0}% OF YOUR TIME`, M + 28, y3 + 200, 30)
-    text(`${fmt(r.episodes)} EPISODES${r.chapters ? ` · ${fmt(r.chapters)} CH` : ''}`, M + 28, y3 + h3 - 28, 28)
-    const xR = M + wL + 18
-    const wR = W - M - xR
-    panel(xR, y3, wR, h3, PAPER)
-    text('THIS YEAR YOU WERE', xR + 28, y3 + 52, 32)
-    const pn = r.persona.name.replace(/^The /, 'THE ').toUpperCase()
-    const ps = fit(pn, wR - 56, 70)
-    text(pn, xR + 28, y3 + 132, ps)
-    g.font = `500 30px system-ui, sans-serif`
-    // the line, wrapped
-    const words = r.persona.line.split(' '); let line = '', ly = y3 + 190
-    for (const w of words) {
-      if (g.measureText(line + w).width > wR - 56) { text(line, xR + 28, ly, 30, INK, '500', 'system-ui, sans-serif'); line = ''; ly += 38 }
-      line += w + ' '
-    }
-    text(line, xR + 28, ly, 30, INK, '500', 'system-ui, sans-serif')
-    text('TO BE CONTINUED…', W - M - 24, y3 + h3 - 26, 30, INK, '', DISPLAY, 'right')
-    return c
-  }
-  const blob = () => new Promise<Blob>((res, rej) => drawCard().toBlob((b) => (b ? res(b) : rej(new Error('Couldn’t draw the card'))), 'image/png'))
+  // ---- exports: the share card and the phone story pages are drawn on canvases (see recapcanvas.ts) ----
+  const hueNow = () => Number(getComputedStyle(document.documentElement).getPropertyValue('--hue')) || 195
+  let exporting = $state(false)
+  const toBlob = (c: HTMLCanvasElement) => new Promise<Blob>((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('Couldn’t draw the card'))), 'image/png'))
+  const bytesOf = async (c: HTMLCanvasElement) => Array.from(new Uint8Array(await (await toBlob(c)).arrayBuffer()))
+  async function summary() { return renderSummary(r, await preload(r), hueNow()) }
+  /** Puts the card on the clipboard. The picture is handed over as a promise so the click still counts while it is drawn. */
+  const copyImage = () => navigator.clipboard.write([new ClipboardItem({ 'image/png': summary().then(toBlob) })])
   async function copyCard() {
+    exporting = true
+    try { await copyImage(); toast('Recap card copied. Paste it anywhere.', 'ok', 3000) }
+    catch (e) { toast('Couldn’t copy: ' + errText(e), 'error') } finally { exporting = false }
+  }
+
+  // ---- share: open the app when it is installed, otherwise the website ----
+  let shares = $state<api.ShareTarget[]>([])
+  onMount(() => { api.shareTargets().then((t) => (shares = t)).catch(() => {}) })
+  const shareText = $derived(`My ${r.year} anime recap: ${fmt(Math.round(r.hours))} hours${r.genres[0] ? `, mostly ${r.genres[0].name}` : ''}. #KomaRecap`)
+  async function shareTo(t: api.ShareTarget) {
+    exporting = true
     try {
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': await blob() })])
-      toast('Recap card copied. Paste it anywhere.', 'ok', 3000)
-    } catch (e) { toast('Couldn’t copy: ' + errText(e), 'error') }
+      // apps can't take a picture through a link, so the card goes on the clipboard and you paste it in
+      await copyImage()
+      const via = await api.shareOpen(t.id, shareText)
+      toast(`Card copied. ${t.name} ${via === 'app' ? 'app' : 'website'} opened: paste it in.`, 'ok', 6000)
+    } catch (e) { toast(`Couldn’t share to ${t.name}: ` + errText(e), 'error') } finally { exporting = false }
   }
   async function saveCard() {
+    exporting = true
     try {
-      const bytes = Array.from(new Uint8Array(await (await blob()).arrayBuffer()))
-      const path = await api.savePng(`koma-recap-${r.year}.png`, bytes)
+      const path = await api.savePng(`koma-recap-${r.year}.png`, await bytesOf(await summary()))
       toast('Saved to ' + path, 'ok', 5000)
-    } catch (e) { toast('Couldn’t save: ' + errText(e), 'error') }
+    } catch (e) { toast('Couldn’t save: ' + errText(e), 'error') } finally { exporting = false }
   }
+  /** One 1080x1920 picture per slide plus the summary card, in a folder in Pictures\Koma, for stories and phone screens. */
+  async function saveStories() {
+    exporting = true
+    try {
+      toast('Drawing your story pages…', 'info', 2500)
+      const art = await preload(r)
+      const pages = renderStories(r, art, hueNow())
+      const folder = `Recap ${r.year}`
+      for (const pg of pages) await api.savePng(pg.name, await bytesOf(pg.canvas), folder)
+      await api.savePng(`${String(pages.length + 1).padStart(2, '0')}-summary.png`, await bytesOf(renderSummary(r, art, hueNow())), folder)
+      await api.openPictures(folder).catch(() => {})
+      toast(`Saved ${pages.length + 1} pages to Pictures\Koma\${folder}. Send them to your phone.`, 'ok', 7000)
+    } catch (e) { toast('Couldn’t save the pages: ' + errText(e), 'error') } finally { exporting = false }
+  }
+  const sfx = ['DON!', 'ZUUN!', 'BAAN!', 'DOKI!', 'GOGOGO', 'KYAA!']
   /** Big names shrink as they get longer so they stay inside their panel. */
   const big = (t: string) => `font-size: ${t.length <= 7 ? 19 : t.length <= 10 ? 15 : t.length <= 15 ? 11 : 8.5}cqw`
-  const sfx = ['DON!', 'ZUUN!', 'BAAN!', 'DOKI!', 'GOGOGO', 'KYAA!']
+  const auraBg = (a: { hue: number }[]) => a.map((x, i) => `radial-gradient(circle at ${[22, 78, 50][i % 3]}% ${[28, 34, 78][i % 3]}%, oklch(0.74 0.2 ${x.hue}) 0, transparent 58%)`).join(', ')
 </script>
+
+{#snippet shareRow()}
+  {#if shares.length}
+    <div class="share" role="group" aria-label="Share your recap">
+      <span class="lab">Share</span>
+      {#each shares as t}
+        <button class="chip-s" onclick={() => shareTo(t)} disabled={exporting} title={t.app ? `Opens the ${t.name} app` : `Opens ${t.name} in your browser`}>{t.name}<i class:app={t.app}>{t.app ? 'app' : 'web'}</i></button>
+      {/each}
+    </div>
+  {/if}
+{/snippet}
 
 <div class="page recap">
   <div class="page-head">
@@ -276,9 +195,11 @@
       <p class="persona"><b>{r.persona.name}.</b> {r.persona.line}</p>
       <div class="acts">
         <button class="btn go" onclick={start}><Icon name="play" size={16} /> Read my recap</button>
-        <button class="btn" onclick={copyCard}>Copy share card</button>
-        <button class="btn ghost" onclick={saveCard}>Save as image</button>
+        <button class="btn" onclick={saveStories} disabled={exporting}>{exporting ? 'Drawing…' : 'Save for phone'}</button>
+        <button class="btn" onclick={copyCard} disabled={exporting}>Copy share card</button>
+        <button class="btn ghost" onclick={saveCard} disabled={exporting}>Save card</button>
       </div>
+      {@render shareRow()}
       {#if note}<p class="foot">{note}</p>{/if}
     </section>
   {/if}
@@ -328,15 +249,49 @@
           </div>
         {:else if s.id === 'list'}
           <div class="cap-box top" style="--d:0ms">Your top five</div>
-          <ol class="strips">{#each r.topShows as t, i}<li style:--d="{120 + i * 110}ms" class:first={i === 0}><b>{i + 1}</b><span>{t.title}</span><em>{fmt(Math.round(t.minutes / 60))}h</em></li>{/each}</ol>
+          <ol class="strips">{#each r.topShows as t, i}<li style:--d="{120 + i * 110}ms" class:first={i === 0}><div class="th">{#if t.cover}<img src={api.img(t.cover)} alt="" />{/if}<b>{i + 1}</b></div><span>{t.title}</span><em>{fmt(Math.round(t.minutes / 60))}h</em></li>{/each}</ol>
+        {:else if s.id === 'fun'}
+          <div class="pn full burst" style="--d:0ms">
+            <div class="rays" aria-hidden="true"></div>
+            <div class="plate center"><span class="num">{fmt(r.films)}</span><span class="cap-line">feature films, back to back</span></div>
+            <b class="sfx">{pop}</b>
+          </div>
+          <div class="cap-box" style="--d:350ms">Roughly 110 minutes each.</div>
         {:else if s.id === 'genres'}
           <div class="cap-box top" style="--d:0ms">What you reach for</div>
           <div class="pn wide tone" style="--d:150ms"><div class="dots" aria-hidden="true"></div><h2 class="giant" style={big(r.genres[0].name)}>{r.genres[0].name}</h2></div>
           <ul class="meters">{#each r.genres as g, i}<li style:--d="{300 + i * 100}ms"><span>{g.name}</span><div><i style:width="{Math.max(6, g.share * 100 / r.genres[0].share)}%"></i></div><em>{Math.round(g.share * 100)}%</em></li>{/each}</ul>
+        {:else if s.id === 'aura'}
+          <div class="cap-box top" style="--d:0ms">Your {r.year} aura</div>
+          <div class="pn aura" style="--d:150ms"><div class="glow" style:background={auraBg(r.aura)}></div><div class="dots" aria-hidden="true"></div>
+            <div class="chips">{#each r.aura as a}<span>{a.genre}</span>{/each}</div></div>
+          <div class="cap-box" style="--d:350ms">Made from your top genres.</div>
         {:else if s.id === 'months'}
           <div class="cap-box top" style="--d:0ms">Your busiest month</div>
           <div class="pn wide short" style="--d:150ms"><h2 class="giant" style={big(monthName(r.busiestMonth!))}>{monthName(r.busiestMonth!)}</h2></div>
           <div class="pn chart" style="--d:300ms" aria-hidden="true">{#each r.months as m, i}<div class="col" class:peak={i === r.busiestMonth}><i style:height="{Math.max(4, (m / maxMonth) * 100)}%"></i><span>{monthName(i).slice(0, 1)}</span></div>{/each}</div>
+        {:else if s.id === 'clock'}
+          <div class="cap-box top" style="--d:0ms">When you watch</div>
+          <div class="pn wide short" style="--d:150ms"><h2 class="giant" style={big(r.clock!.label)}>{r.clock!.label}</h2></div>
+          <div class="pn chart" style="--d:300ms" aria-hidden="true">{#each r.clock!.hours as m, i}<div class="col thin" class:peak={i === r.clock!.hour}><i style:height="{Math.max(4, (m / Math.max(1, ...r.clock!.hours)) * 100)}%"></i><span>{i % 6 === 0 ? i : ''}</span></div>{/each}</div>
+          <div class="cap-box" style="--d:450ms">{r.clock!.name}.</div>
+        {:else if s.id === 'streak'}
+          <div class="pn full burst" style="--d:0ms">
+            <div class="rays" aria-hidden="true"></div>
+            <div class="plate center"><span class="num">{r.streak}</span><span class="cap-line">days in a row</span></div>
+            <b class="sfx">{pop}</b>
+          </div>
+          <div class="cap-box" style="--d:350ms">Your longest streak this year.</div>
+        {:else if s.id === 'first'}
+          <div class="pn tall tone" style="--d:0ms">
+            <div class="dots" aria-hidden="true"></div>
+            {#if r.firstShow!.item.cover}<img class="poster" src={api.img(r.firstShow!.item.cover)} alt="" />{/if}
+            <div class="tag">First up</div>
+          </div>
+          <div class="pn bubble-panel" style="--d:300ms">
+            <div class="bubble"><b>{r.firstShow!.item.title}</b></div>
+            <p class="meta">Where your year began: {r.firstShow!.date}.</p>
+          </div>
         {:else if s.id === 'day'}
           <div class="pn full burst" style="--d:0ms">
             <div class="rays" aria-hidden="true"></div>
@@ -349,11 +304,23 @@
           <div class="pn wide tone" style="--d:150ms"><div class="dots" aria-hidden="true"></div><h2 class="giant" style={big(r.studios[0].name)}>{r.studios[0].name}</h2></div>
           <div class="cap-box" style="--d:350ms">{Math.round(r.studios[0].share * 100)}% of your watch time.</div>
         {:else if s.id === 'manga'}
-          <div class="pn full burst" style="--d:0ms">
-            <div class="rays" aria-hidden="true"></div>
-            <div class="plate center"><span class="num">{fmt(r.chapters)}</span><span class="cap-line">chapters read</span></div>
-          </div>
-          {#if r.topManga[0]}<div class="cap-box" style="--d:350ms">Most read: {r.topManga[0].title}</div>{/if}
+          {#if r.topManga[0]?.cover}
+            <div class="pn tall tone" style="--d:0ms">
+              <div class="dots" aria-hidden="true"></div>
+              <img class="poster" src={api.img(r.topManga[0].cover)} alt="" />
+              <div class="tag">{fmt(r.chapters)} ch</div>
+            </div>
+            <div class="pn bubble-panel" style="--d:300ms">
+              <div class="bubble"><b>{r.topManga[0].title}</b></div>
+              <p class="meta">{fmt(r.chapters)} chapters read this year.</p>
+            </div>
+          {:else}
+            <div class="pn full burst" style="--d:0ms">
+              <div class="rays" aria-hidden="true"></div>
+              <div class="plate center"><span class="num">{fmt(r.chapters)}</span><span class="cap-line">chapters read</span></div>
+            </div>
+            {#if r.topManga[0]}<div class="cap-box" style="--d:350ms">Most read: {r.topManga[0].title}</div>{/if}
+          {/if}
         {:else if s.id === 'persona'}
           <div class="cap-box top" style="--d:0ms">Character profile</div>
           <div class="pn wide tone" style="--d:150ms"><div class="dots" aria-hidden="true"></div><h2 class="giant" style={big(r.persona.name)}>{r.persona.name}</h2></div>
@@ -370,10 +337,12 @@
             <div class="plate center"><h2 class="giant">To be<br />continued…</h2></div>
           </div>
           <div class="acts" style="--d:350ms">
-            <button class="btn go" onclick={copyCard}>Copy card</button>
-            <button class="btn" onclick={saveCard}>Save image</button>
+            <button class="btn go" onclick={saveStories} disabled={exporting}>{exporting ? 'Drawing…' : 'Save for phone'}</button>
+            <button class="btn" onclick={copyCard} disabled={exporting}>Copy card</button>
+            <button class="btn" onclick={saveCard} disabled={exporting}>Save card</button>
             <button class="btn ghost" onclick={() => (slide = 0)}><Icon name="replay" size={16} /> Read again</button>
           </div>
+          <div class="share-wrap" style="--d:500ms">{@render shareRow()}</div>
         {/if}
       </div>
     {/key}
@@ -407,6 +376,19 @@
   .cover .btn:hover { transform: translate(-2px, -2px); box-shadow: 6px 6px 0 var(--ink); }
   .cover .btn:active { transform: translate(3px, 3px); box-shadow: 1px 1px 0 var(--ink); }
   .cover .btn.go { background: var(--spot); }
+  .share { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+  .share .lab { font-family: var(--display); text-transform: uppercase; letter-spacing: 0.06em; margin-right: 0.2rem; }
+  .chip-s { display: inline-flex; align-items: center; gap: 0.45rem; background: var(--paper); color: var(--ink); border: 3px solid var(--ink); padding: 0.3rem 0.65rem; font: 800 0.85rem/1 system-ui, sans-serif; text-transform: uppercase; letter-spacing: 0.03em; cursor: pointer; box-shadow: 3px 3px 0 var(--ink); transform: skewX(-4deg); }
+  .chip-s i { font-style: normal; font-size: 0.62rem; padding: 0.12rem 0.3rem; background: var(--ink); color: var(--paper); letter-spacing: 0.08em; }
+  .chip-s i.app { background: var(--spot); color: var(--ink); }
+  .chip-s:hover:not(:disabled) { transform: skewX(-4deg) translate(-2px, -2px); box-shadow: 5px 5px 0 var(--ink); }
+  .chip-s:active:not(:disabled) { transform: skewX(-4deg) translate(2px, 2px); box-shadow: 1px 1px 0 var(--ink); }
+  .chip-s:disabled { opacity: 0.55; cursor: progress; }
+  .chip-s:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+  .share-wrap { animation: slam 0.45s var(--ease, ease-out) backwards; animation-delay: var(--d); justify-self: center; }
+  .sheet .share { justify-content: center; }
+  .sheet .share .lab { font-size: 3.6cqw; }
+  .sheet .chip-s { font-size: 3cqw; border-width: 0.6cqw; box-shadow: 0.7cqw 0.7cqw 0 var(--ink); }
   .foot { font-size: 0.78rem; opacity: 0.7; }
   .locked { text-align: left; }
   .locked .title { margin: 0; font-family: var(--display); font-weight: 400; font-size: clamp(2.6rem, 8vw, 4.6rem); text-transform: uppercase; line-height: 0.95; }
@@ -446,7 +428,6 @@
   .cap-line { font-family: var(--display); font-size: 6.6cqw; text-transform: uppercase; letter-spacing: 0.05em; }
   .seal { position: absolute; right: 4cqw; bottom: 4cqw; width: 11cqw; border: 0.7cqw solid var(--ink); z-index: 2; border-radius: 1.6cqw; }
   .pn .sfx { position: absolute; right: 3cqw; top: 3cqw; font-family: var(--display); font-size: 10cqw; color: var(--spot2); -webkit-text-stroke: 0.9cqw var(--ink); paint-order: stroke fill; transform: rotate(10deg); z-index: 2; animation: thud 0.45s 0.35s var(--ease, ease-out) backwards; }
-  .pn .sfx.small { font-size: 7cqw; top: 1.5cqw; }
   .cap-box { justify-self: start; align-self: end; background: var(--paper); border: 0.7cqw solid var(--ink); padding: 1.6cqw 3cqw; font-family: var(--display); font-size: 5cqw; letter-spacing: 0.03em; animation: slam 0.45s var(--ease, ease-out) backwards; animation-delay: var(--d, 0ms); }
   .cap-box.top { align-self: start; background: var(--spot); }
   .sheet:has(.cap-box.top) { grid-template-rows: auto 1fr; }
@@ -467,11 +448,27 @@
   /* top five */
   .strips { list-style: none; margin: 0; padding: 0; display: grid; gap: 2.4cqw; align-content: stretch; grid-auto-rows: 1fr; min-height: 0; }
   .strips li { display: grid; grid-template-columns: 11cqw 1fr auto; align-items: center; gap: 3cqw; border: 0.7cqw solid var(--ink); background: var(--paper); padding: 0 3cqw 0 0; transform: skewX(-5deg); animation: slam 0.45s var(--ease, ease-out) backwards; animation-delay: var(--d); min-height: 0; }
+  .strips .th { position: relative; align-self: stretch; background: var(--ink); overflow: hidden; border-right: 0.7cqw solid var(--ink); }
+  .strips .th img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: skewX(5deg) scale(1.15); }
+  .strips .th b { position: absolute; left: 0; top: 0; background: var(--ink); color: var(--paper); font-size: 3.6cqw; padding: 0 1.2cqw; }
+  .strips li.first .th b { background: var(--spot); color: var(--ink); }
   .strips b { align-self: stretch; display: grid; place-items: center; background: var(--ink); color: var(--paper); font-family: var(--display); font-weight: 400; font-size: 7cqw; }
   .strips li.first b { background: var(--spot); color: var(--ink); }
   .strips span { font-weight: 800; font-size: 4.4cqw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .strips em { font-style: normal; font-family: var(--display); font-size: 5cqw; }
   .sheet:has(.strips) { grid-template-rows: auto 1fr; }
+
+  /* aura */
+  .aura { display: grid; place-items: end start; background: #10181a; }
+  .aura .glow { position: absolute; inset: -10%; filter: blur(7cqw); opacity: 0.95; animation: breathe 6s ease-in-out infinite alternate; }
+  .aura .dots { opacity: 0.35; -webkit-mask-image: linear-gradient(0deg, #000, transparent 70%); mask-image: linear-gradient(0deg, #000, transparent 70%); }
+  .aura .chips { position: relative; display: grid; gap: 1.6cqw; padding: 4cqw; justify-items: start; }
+  .aura .chips span { background: var(--paper); border: 0.7cqw solid var(--ink); padding: 1cqw 3cqw; font-family: var(--display); font-size: 6cqw; text-transform: uppercase; }
+  .sheet:has(.aura) { grid-template-rows: auto minmax(0, 1fr) auto; }
+  .col.thin { gap: 0.4cqw; }
+  .chart:has(.thin) { gap: 0.5cqw; }
+  .chart .thin span { font-size: 2.6cqw; }
+  @keyframes breathe { to { transform: scale(1.12) rotate(4deg); } }
 
   /* meters */
   .meters { list-style: none; margin: 0; padding: 0; display: grid; gap: 2cqw; }

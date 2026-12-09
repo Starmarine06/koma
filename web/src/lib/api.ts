@@ -97,7 +97,11 @@ export const login = () => invoke<Viewer>('login')
 export const logout = () => invoke<void>('logout')
 export const myLists = (userId: number, kind: Kind) => invoke<ListEntry[]>('my_lists', { userId, kind })
 export const wrappedLists = (userId: number, kind: Kind) => invoke<any[]>('wrapped_lists', { userId, kind })
-export const savePng = (name: string, bytes: number[]) => invoke<string>('save_png', { name, bytes })
+export const savePng = (name: string, bytes: number[], folder?: string) => invoke<string>('save_png', { name, bytes, folder })
+export interface ShareTarget { id: string; name: string; app: boolean }
+export const shareTargets = () => invoke<ShareTarget[]>('share_targets')
+export const shareOpen = (target: string, text: string) => invoke<string>('share_open', { target, text })
+export const openPictures = (folder: string) => invoke<void>('open_pictures', { folder })
 export const syncProgress = (mediaId: number, number: number, status?: string) =>
   invoke<void>('sync_progress', { mediaId, number, status: status ?? null })
 export const skipTimes = (anilistId: number, malId: number | null, episode: number, length: number) =>

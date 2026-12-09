@@ -429,25 +429,120 @@ async fn skip_times(anilist_id: u64, mal_id: Option<u64>, episode: u32, length: 
     }
 }
 
-/// Saves a PNG (the recap card) into the Pictures folder and returns where it went.
+/// Letters, digits, dash, dot and space only, so a name can never leave the folder it is meant for.
+fn safe_part(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == ' ' { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('.')
+        .to_string()
+}
+
+fn koma_pictures(app: &tauri::AppHandle, folder: Option<&str>) -> Result<std::path::PathBuf, String> {
+    let mut dir = app.path().picture_dir().map_err(|e| e.to_string())?.join("Koma");
+    if let Some(f) = folder.map(safe_part).filter(|f| !f.is_empty()) {
+        dir = dir.join(f);
+    }
+    Ok(dir)
+}
+
+/// Saves a PNG (a recap card or story page) into Pictures\Koma, optionally in a sub-folder, and returns where it went.
 #[tauri::command]
-fn save_png(app: tauri::AppHandle, name: String, bytes: Vec<u8>) -> Result<String, String> {
-    let clean: String = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
-        .collect();
+fn save_png(app: tauri::AppHandle, name: String, bytes: Vec<u8>, folder: Option<String>) -> Result<String, String> {
+    let clean = safe_part(&name);
     if !clean.ends_with(".png") || bytes.len() > 20_000_000 {
         return Err("not a PNG I can save".into());
     }
-    let dir = app
-        .path()
-        .picture_dir()
-        .map_err(|e| e.to_string())?
-        .join("Koma");
+    let dir = koma_pictures(&app, folder.as_deref())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(clean);
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Opens a folder under Pictures\Koma in Explorer.
+#[tauri::command]
+fn open_pictures(app: tauri::AppHandle, folder: String) -> Result<(), String> {
+    let dir = koma_pictures(&app, Some(&folder))?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(dir.to_string_lossy(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+// ---- sharing the recap: open the app if it is installed, otherwise the website ----
+
+/// Everything a share target needs, for text already percent-encoded: (name, URL scheme of the desktop app, app link, website link).
+fn share_def(id: &str, t: &str) -> Option<(&'static str, Option<&'static str>, Option<String>, String)> {
+    Some(match id {
+        "whatsapp" => ("WhatsApp", Some("whatsapp"), Some(format!("whatsapp://send?text={t}")), format!("https://wa.me/?text={t}")),
+        "telegram" => ("Telegram", Some("tg"), Some(format!("tg://msg?text={t}")), "https://web.telegram.org/".into()),
+        "instagram" => ("Instagram", Some("instagram"), Some("instagram://app".into()), "https://www.instagram.com/".into()),
+        "x" => ("X", Some("twitter"), Some(format!("twitter://post?message={t}")), format!("https://x.com/intent/post?text={t}")),
+        "reddit" => ("Reddit", None, None, format!("https://www.reddit.com/submit?title={t}")),
+        "discord" => ("Discord", Some("discord"), Some("discord://-/channels/@me".into()), "https://discord.com/app".into()),
+        _ => return None,
+    })
+}
+const SHARE_IDS: [&str; 6] = ["whatsapp", "telegram", "instagram", "x", "reddit", "discord"];
+
+fn percent_encode(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
+
+/// Whether Windows has an app registered for a link scheme such as `whatsapp:`.
+#[cfg(windows)]
+fn scheme_installed(scheme: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("reg")
+        .args(["query", &format!("HKCR\\{scheme}"), "/v", "URL Protocol"])
+        .creation_flags(0x0800_0000) // no console window
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+#[cfg(not(windows))]
+fn scheme_installed(_: &str) -> bool {
+    false
+}
+
+#[derive(serde::Serialize)]
+struct ShareTarget {
+    id: &'static str,
+    name: &'static str,
+    /// The desktop app is installed, so sharing opens it. Otherwise the website opens.
+    app: bool,
+}
+
+#[tauri::command]
+fn share_targets() -> Vec<ShareTarget> {
+    SHARE_IDS
+        .iter()
+        .filter_map(|id| {
+            let (name, scheme, _, _) = share_def(id, "")?;
+            Some(ShareTarget { id, name, app: scheme.is_some_and(scheme_installed) })
+        })
+        .collect()
+}
+
+/// Opens the chosen app (or its website when the app isn't there) with a short message ready. Only these targets exist: no arbitrary links.
+#[tauri::command]
+fn share_open(app: tauri::AppHandle, target: String, text: String) -> Result<String, String> {
+    let text: String = text.chars().take(280).collect();
+    let (_, scheme, app_url, web_url) = share_def(&target, &percent_encode(&text)).ok_or("unknown share target")?;
+    let (url, via) = match (scheme, app_url) {
+        (Some(sc), Some(u)) if scheme_installed(sc) => (u, "app"),
+        _ => (web_url, "website"),
+    };
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())?;
+    Ok(via.into())
 }
 
 #[tauri::command]
@@ -586,6 +681,9 @@ pub fn run() {
             my_lists,
             wrapped_lists,
             save_png,
+            open_pictures,
+            share_targets,
+            share_open,
             sync_progress,
             skip_times,
             open_folder,

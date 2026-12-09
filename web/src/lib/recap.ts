@@ -31,7 +31,44 @@ export interface Recap {
   logged: number // episodes and chapters Koma saw itself
   estimated: number // the rest, worked out from AniList dates
   persona: { name: string; line: string }
+  /** Where the year began: the first show you started. */
+  firstShow: { item: Item; date: string } | null
+  /** Longest run of days in a row with something watched or read (only from what Koma saw). */
+  streak: number | null
+  /** When you watch: the hour that comes up most, as a name for the habit. Only from what Koma saw. */
+  clock: { name: string; hour: number; label: string; hours: number[] } | null
+  /** Your hours as feature films back to back. */
+  films: number
+  /** Three colours for the year, taken from your top genres. */
+  aura: { genre: string; hue: number }[]
   empty: boolean
+}
+
+/** One hue per genre, so a year of genres turns into a colour. */
+const GENRE_HUE: Record<string, number> = {
+  Action: 25, Adventure: 85, Comedy: 70, Drama: 300, Fantasy: 280, Horror: 355, Mystery: 255, Psychological: 330, Romance: 345,
+  'Sci-Fi': 205, 'Slice of Life': 145, Sports: 110, Supernatural: 265, Thriller: 12, Music: 315, Mecha: 225, Ecchi: 335, 'Mahou Shoujo': 320,
+}
+const hueOf = (g: string) => GENRE_HUE[g] ?? ([...g].reduce((a, c) => a + c.charCodeAt(0), 0) * 37) % 360
+
+export type SlideId = 'intro' | 'hours' | 'fun' | 'top' | 'list' | 'genres' | 'aura' | 'months' | 'clock' | 'streak' | 'day' | 'first' | 'studio' | 'manga' | 'persona' | 'share'
+/** The slides worth showing for this recap, in order. The tone picks the page's spot colour. */
+export function slideList(r: Recap): { id: SlideId; tone: number }[] {
+  if (r.empty) return []
+  const s: { id: SlideId; tone: number }[] = [{ id: 'intro', tone: 0 }, { id: 'hours', tone: 1 }]
+  if (r.films >= 2) s.push({ id: 'fun', tone: 2 })
+  if (r.topShows.length) s.push({ id: 'top', tone: 2 }, { id: 'list', tone: 0 })
+  if (r.genres.length) s.push({ id: 'genres', tone: 1 })
+  if (r.aura.length) s.push({ id: 'aura', tone: 2 })
+  if (r.busiestMonth !== null) s.push({ id: 'months', tone: 0 })
+  if (r.clock) s.push({ id: 'clock', tone: 1 })
+  if (r.streak) s.push({ id: 'streak', tone: 2 })
+  if (r.busiestDay) s.push({ id: 'day', tone: 0 })
+  if (r.firstShow) s.push({ id: 'first', tone: 1 })
+  if (r.studios.length) s.push({ id: 'studio', tone: 2 })
+  if (r.chapters > 0) s.push({ id: 'manga', tone: 0 })
+  s.push({ id: 'persona', tone: 1 }, { id: 'share', tone: 2 })
+  return s
 }
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
@@ -151,6 +188,25 @@ export function buildRecap(year: number, entries: RawEntry[], log: Played[]): Re
   const best = [...scored].sort((a, b) => b.score - a.score)[0]
   const topRated = best ? { id: best.media.id, kind: 'anime' as Kind, title: nameOf(best.media), cover: best.media.coverImage?.large ?? null, minutes: 0, units: best.progress, score: best.score } : null
 
+  // when and how often, from what Koma saw happen
+  const seenAll = evs.filter((e) => e.logged)
+  const hourBins = Array(24).fill(0) as number[]
+  for (const e of seenAll) hourBins[new Date(e.at).getHours()] += e.units
+  const seenTotal = hourBins.reduce((a, b) => a + b, 0)
+  const peakHour = hourBins.indexOf(Math.max(...hourBins))
+  const clock = seenTotal >= 6 ? {
+    name: peakHour >= 22 || peakHour <= 4 ? 'Night Owl' : peakHour <= 8 ? 'Early Bird' : peakHour <= 16 ? 'Daytime Watcher' : 'Prime-Time Regular',
+    hour: peakHour, label: `${peakHour % 12 === 0 ? 12 : peakHour % 12} ${peakHour < 12 ? 'AM' : 'PM'}`, hours: hourBins,
+  } : null
+  const dayKeys = [...new Set(seenAll.map((e) => { const d = new Date(e.at); return Math.floor(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12).getTime() / 86_400_000) }))].sort((a, b) => a - b)
+  let longest = dayKeys.length ? 1 : 0, run = 1
+  for (let i = 1; i < dayKeys.length; i++) { run = dayKeys[i] === dayKeys[i - 1] + 1 ? run + 1 : 1; longest = Math.max(longest, run) }
+
+  const firstEv = [...anime].sort((a, b) => (a.from ?? a.at) - (b.from ?? b.at))[0]
+  const firstShow = firstEv
+    ? { item: { id: firstEv.id, kind: firstEv.kind, title: firstEv.title, cover: firstEv.cover, minutes: 0, units: 0, score: 0 }, date: new Date(firstEv.from ?? firstEv.at).toLocaleDateString(undefined, { month: 'long', day: 'numeric' }) }
+    : null
+
   const loggedCount = evs.filter((e) => e.logged).reduce((a, e) => a + e.units, 0)
   const total = episodes + chapters
   const hours = Math.round(minutes / 6) / 10
@@ -162,6 +218,9 @@ export function buildRecap(year: number, entries: RawEntry[], log: Played[]): Re
     favouriteWeekday: wdPeak > 0 ? WEEKDAYS[weekdays.indexOf(wdPeak)] : null,
     avgScore, topRated, logged: loggedCount, estimated: Math.max(0, total - loggedCount),
     persona: persona(hours, shows.length, genres[0]?.name, finished.length),
+    firstShow, streak: longest >= 2 ? longest : null, clock,
+    films: Math.round(minutes / 110),
+    aura: genres.slice(0, 3).map((g) => ({ genre: g.name, hue: hueOf(g.name) })),
     empty: total === 0,
   }
 }
