@@ -35,6 +35,10 @@
     return ys.includes(now) ? ys : [now, ...ys]
   })
   $effect(() => { if (!years.includes(year)) year = years[0] })
+  // a year's recap opens on 1 December and can be watched any time until the year ends; earlier years stay available
+  const today = new Date()
+  const unlocked = $derived(year < today.getFullYear() || (year === today.getFullYear() && today.getMonth() === 11))
+  const daysToOpen = $derived(Math.max(1, Math.ceil((new Date(year, 11, 1).getTime() - today.getTime()) / 86_400_000)))
   const r = $derived<Recap>(buildRecap(year, entries, $state.snapshot(activity.items)))
 
   type Slide = { id: string; tone: number }
@@ -147,6 +151,12 @@
     <div class="skeleton" style="height: 14rem; border-radius: var(--radius, 12px)"></div>
   {:else if failed}
     <div class="empty panel"><Icon name="alert" size={22} /><h2>Couldn’t reach AniList</h2><p class="err selectable">{failed}</p><button class="btn" onclick={load}><Icon name="refresh" size={16} /> Try again</button></div>
+  {:else if !unlocked}
+    <div class="empty panel">
+      <Icon name="star" size={26} />
+      <h2>Your {year} recap opens on 1 December</h2>
+      <p>{daysToOpen === 1 ? 'Tomorrow.' : `${daysToOpen} days to go.`} Keep watching and reading: Koma counts every episode and chapter until then.</p>
+    </div>
   {:else if r.empty}
     <div class="empty">
       <h2>Nothing to recap for {year} yet</h2>
@@ -168,7 +178,7 @@
   {/if}
 </div>
 
-{#if playing && slides.length}
+{#if playing && unlocked && slides.length}
   {@const s = slides[slide]}
   <div class="story tone{s.tone}" role="dialog" aria-modal="true" aria-label="{r.year} recap" tabindex="-1" bind:this={box} onkeydown={key} onclick={tap}>
     <div class="bars" aria-hidden="true">

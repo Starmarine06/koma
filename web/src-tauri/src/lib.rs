@@ -665,6 +665,10 @@ pub fn run() {
             cinema::film_import,
         ])
         .setup(|app| {
+            // the taskbar and Alt+Tab use the window's own icon, so set it rather than rely on the exe's resource
+            if let (Some(w), Some(i)) = (app.get_webview_window("main"), app.default_window_icon().cloned()) {
+                let _ = w.set_icon(i);
+            }
             transcode::clean(app.handle());
             let dir = data_dir(app.handle());
             std::fs::create_dir_all(&dir)?;

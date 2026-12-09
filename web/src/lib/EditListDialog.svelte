@@ -70,7 +70,7 @@
       <small class="dim legend">Edit list</small>
       <h2>{m.title}</h2>
 
-      <div class="field">
+      <div class="grp">
         <span class="lab" id="el-status">Status</span>
         <div class="chips" role="radiogroup" aria-labelledby="el-status">
           {#each options as o}
@@ -79,12 +79,12 @@
         </div>
       </div>
 
-      <label class="field">
+      <label class="grp">
         <span class="lab">{manga ? 'Chapters read' : 'Episodes watched'}{max ? ` (of ${max})` : ''}</span>
-        <input type="number" min="0" max={max ?? undefined} value={progress} oninput={(e) => setProgress(e.currentTarget.valueAsNumber)} />
+        <input class="field" type="number" min="0" max={max ?? undefined} value={progress} oninput={(e) => setProgress(e.currentTarget.valueAsNumber)} />
       </label>
 
-      <div class="field">
+      <div class="grp">
         <span class="lab">Score {score ? `· ${scoreText(score, format)}` : '· unrated'}</span>
         <ScoreInput {format} value={score} onchange={(v) => (score = v)} />
       </div>
@@ -101,7 +101,7 @@
   .veil { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: oklch(0 0 0 / 0.55); backdrop-filter: blur(3px); animation: fade 0.15s; }
   .card { width: min(30rem, 92vw); padding: var(--s5); display: grid; gap: var(--s4); outline: none; animation: rise 0.2s var(--ease); }
   h2 { margin: 0; font-size: 1.25rem; line-height: 1.25; }
-  .field { display: grid; gap: var(--s2); }
+  .grp { display: grid; gap: var(--s2); }
   .lab { font-size: 0.8125rem; font-weight: 600; }
   .chips { display: flex; flex-wrap: wrap; gap: var(--s2); }
   .chip { padding: 0.35rem 0.75rem; border-radius: var(--radius, 8px); border: 1px solid var(--line, oklch(1 0 0 / 0.15)); background: transparent; color: inherit; cursor: pointer; font: inherit; }
