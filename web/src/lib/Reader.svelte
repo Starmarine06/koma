@@ -4,6 +4,7 @@
   import { reader, readerPrefs, saveReaderPrefs } from './readerstate.svelte'
   import { chapterNumber, errText } from './util'
   import { session, setProgress, entryFor } from './session.svelte'
+  import { logPlayed } from './activity.svelte'
   import { toast } from './toast.svelte'
   import { touch } from './recent.svelte'
   import { record } from './history.svelte'
@@ -68,6 +69,7 @@
   })
 
   async function finishChapter() {
+    if (ctx.media && !marked.has(index)) logPlayed(ctx.media, number, 0)
     if (!ctx.media || marked.has(index) || !session.user) return
     marked.add(index)
     const have = entryFor(ctx.media.id, ctx.media.kind)?.progress ?? 0

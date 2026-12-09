@@ -9,6 +9,7 @@
   import Downloads from './lib/Downloads.svelte'
   import Discover from './lib/Discover.svelte'
   import Chart from './lib/Chart.svelte'
+  import Recap from './lib/Recap.svelte'
   import RateDialog from './lib/RateDialog.svelte'
   import EditListDialog from './lib/EditListDialog.svelte'
   import ContextMenu from './lib/ContextMenu.svelte'
@@ -174,6 +175,8 @@
         <Films />
       {:else if route.page === 'downloads'}
         <Downloads />
+      {:else if route.page === 'recap'}
+        <Recap />
       {:else}
         <Settings />
       {/if}

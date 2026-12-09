@@ -314,6 +314,19 @@ async fn my_lists(
     state.lists(user_id, kind).await.map_err(|e| e.to_string())
 }
 
+/// Raw list entries with dates, length, genres and studios, for the yearly recap.
+#[tauri::command]
+async fn wrapped_lists(
+    state: Tracker<'_>,
+    user_id: u64,
+    kind: MediaKind,
+) -> Result<Vec<serde_json::Value>, String> {
+    state
+        .wrapped_entries(user_id, kind)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Saves locally first (works offline), then pushes to AniList when signed in.
 #[tauri::command]
 async fn sync_progress(
@@ -414,6 +427,27 @@ async fn skip_times(anilist_id: u64, mal_id: Option<u64>, episode: u32, length: 
         Some(m) => aniskip(m, episode, length).await,
         None => vec![],
     }
+}
+
+/// Saves a PNG (the recap card) into the Pictures folder and returns where it went.
+#[tauri::command]
+fn save_png(app: tauri::AppHandle, name: String, bytes: Vec<u8>) -> Result<String, String> {
+    let clean: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+        .collect();
+    if !clean.ends_with(".png") || bytes.len() > 20_000_000 {
+        return Err("not a PNG I can save".into());
+    }
+    let dir = app
+        .path()
+        .picture_dir()
+        .map_err(|e| e.to_string())?
+        .join("Koma");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(clean);
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -550,6 +584,8 @@ pub fn run() {
             login,
             logout,
             my_lists,
+            wrapped_lists,
+            save_png,
             sync_progress,
             skip_times,
             open_folder,
@@ -595,6 +631,7 @@ pub fn run() {
             transcode::transcode_open,
             transcode::transcode_stop,
             release::browse_season,
+            release::browse_find,
             release::browse_recent,
             release::browse_schedule,
             release::card_info,

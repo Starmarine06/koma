@@ -96,6 +96,8 @@ export const sessionCheck = () => invoke<Viewer | null>('session')
 export const login = () => invoke<Viewer>('login')
 export const logout = () => invoke<void>('logout')
 export const myLists = (userId: number, kind: Kind) => invoke<ListEntry[]>('my_lists', { userId, kind })
+export const wrappedLists = (userId: number, kind: Kind) => invoke<any[]>('wrapped_lists', { userId, kind })
+export const savePng = (name: string, bytes: number[]) => invoke<string>('save_png', { name, bytes })
 export const syncProgress = (mediaId: number, number: number, status?: string) =>
   invoke<void>('sync_progress', { mediaId, number, status: status ?? null })
 export const skipTimes = (anilistId: number, malId: number | null, episode: number, length: number) =>
@@ -144,6 +146,8 @@ export interface WatchRow {
   status: string | null; last_episode: number; next_at: number | null; added: number; done: boolean
 }
 export interface Note { id: number; at: number; title: string; body: string; media_id: number | null; kind: Kind | null; seen: boolean }
+export interface FindQuery { kind: Kind; search?: string; year?: number; sort?: string; format?: string; genre?: string; status?: string; page?: number }
+export const browseFind = (query: FindQuery) => invoke<CardPage>('browse_find', { query })
 export const browseSeason = (query: SeasonQuery) => invoke<CardPage>('browse_season', { query })
 export const browseRecent = (page = 1) => invoke<CardPage>('browse_recent', { page })
 export const browseSchedule = (from: number, to: number, page = 1) => invoke<CardPage>('browse_schedule', { from, to, page })

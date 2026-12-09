@@ -5,7 +5,7 @@
   import { openReader } from './readerstate.svelte'
   import { openPlayer } from './playerstate.svelte'
   import { toast } from './toast.svelte'
-  import { errText } from './util'
+  import { errText, chapterNumber } from './util'
   import { onMount } from 'svelte'
 
   let dir = $state('')
@@ -20,7 +20,20 @@
         openReader({ sourceId: '', media: d.media_id ? { id: d.media_id, kind: d.kind, title: d.title, cover_url: d.cover } : null, malId: null, title: d.title, cover: d.cover,
           chapters: [{ name: d.chapter, url: '', date: null, scanlator: null }], index: 0, total: null }, { id: d.id, chapter: d.chapter })
       } else {
-        // an episode plays from its downloaded file; the player needs a name and the local flag
+        // a show we know: queue all its finished downloads like a source's episode list, so progress, the score prompt,
+        // previous/next and autoplay work exactly as they do for streams (the player finds each file by its name)
+        if (d.media_id) {
+          const media = { id: d.media_id, kind: d.kind, title: d.title, cover_url: d.cover }
+          const mine = data.downloads.filter((x) => x.kind === 'anime' && x.media_id === d.media_id && x.state === 'done')
+          const list = (mine.some((x) => x.id === d.id) ? mine : [...mine, d])
+            .map((x, i) => ({ x, n: chapterNumber({ name: x.chapter } as api.Chapter, i, mine.length) }))
+            .sort((a, b) => b.n - a.n)
+          openPlayer({ sourceId: '', media, malId: null, title: d.title, cover: d.cover,
+            chapters: list.map(({ x }) => ({ name: x.chapter, url: `dl:${x.id}`, date: null, scanlator: null })),
+            index: Math.max(0, list.findIndex(({ x }) => x.id === d.id)), total: null })
+          return
+        }
+        // no AniList title behind it: plays on its own from the downloaded file
         openPlayer({ sourceId: '', media: d.media_id ? { id: d.media_id, kind: d.kind, title: d.title, cover_url: d.cover } : null, malId: null, title: d.title, cover: d.cover,
           chapters: [{ name: d.chapter, url: '', date: null, scanlator: null }], index: 0, total: null }, { id: d.id, chapter: d.chapter })
       }

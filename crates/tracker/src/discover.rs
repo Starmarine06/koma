@@ -154,6 +154,32 @@ pub struct SeasonQuery {
     pub page: u32,
 }
 
+/// What the Browse search box asks for: a typed query plus filters, for anime or manga.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FindQuery {
+    /// `anime` (default) or `manga`.
+    pub kind: Option<String>,
+    pub search: Option<String>,
+    pub year: Option<u32>,
+    pub sort: Option<String>,
+    pub format: Option<String>,
+    pub genre: Option<String>,
+    pub status: Option<String>,
+    #[serde(default)]
+    pub page: u32,
+}
+
+const FIND_SORTS: [&str; 7] = [
+    "SEARCH_MATCH",
+    "POPULARITY_DESC",
+    "SCORE_DESC",
+    "TRENDING_DESC",
+    "START_DATE_DESC",
+    "FAVOURITES_DESC",
+    "TITLE_ROMAJI",
+];
+const MANGA_FORMATS: [&str; 3] = ["MANGA", "NOVEL", "ONE_SHOT"];
+
 const SORTS: [&str; 6] = [
     "POPULARITY_DESC",
     "SCORE_DESC",
@@ -206,6 +232,91 @@ impl AniList {
         }
         let vars = Value::Object(vars);
         parse_media_page(&self.post_pub(&query, vars).await?)
+    }
+
+    /// Search with filters for the Browse screen: anime or manga, paged, and when a typed query finds nothing it
+    /// tries likely spellings (typos, run-together words, word beginnings) and ranks those by closeness.
+    pub async fn find(&self, q: &FindQuery) -> Result<CardPage, TrackerError> {
+        let page = self.find_once(q, q.search.as_deref()).await?;
+        let typed = q.search.as_deref().map(str::trim).unwrap_or("");
+        if !page.cards.is_empty() || q.page > 1 || typed.len() < 3 {
+            return Ok(page);
+        }
+        let mut found: Vec<Card> = Vec::new();
+        for batch in crate::fuzzy::variants(typed).chunks(3) {
+            let results = futures_util::future::join_all(batch.iter().map(|v| self.find_once(q, Some(v)))).await;
+            for r in results.into_iter().flatten() {
+                for c in r.cards {
+                    if !found.iter().any(|f| f.media.id == c.media.id) {
+                        found.push(c);
+                    }
+                }
+            }
+            if !found.is_empty() {
+                break;
+            }
+        }
+        found.sort_by(|a, b| {
+            crate::fuzzy::score(typed, &b.media.title).total_cmp(&crate::fuzzy::score(typed, &a.media.title))
+        });
+        found.retain(|c| crate::fuzzy::score(typed, &c.media.title) > 0.3);
+        found.truncate(30);
+        Ok(CardPage { cards: found, has_next: false })
+    }
+
+    async fn find_once(&self, q: &FindQuery, search: Option<&str>) -> Result<CardPage, TrackerError> {
+        let manga = q.kind.as_deref() == Some("manga");
+        let search = search.map(str::trim).filter(|s| !s.is_empty());
+        // AniList reads an explicit null as "must be empty", so only filters that are set go in, declared and used together
+        let mut decl = String::from("$type:MediaType,$sort:[MediaSort],$page:Int");
+        let mut args = String::from("type:$type,sort:$sort,isAdult:false");
+        let mut vars = serde_json::Map::new();
+        vars.insert("type".into(), json!(if manga { "MANGA" } else { "ANIME" }));
+        vars.insert("page".into(), json!(q.page.max(1)));
+        // a typed query ranks by how well it matches unless a sort was chosen
+        let sort = pick(&q.sort, &FIND_SORTS).unwrap_or_else(|| {
+            if search.is_some() { "SEARCH_MATCH" } else { "POPULARITY_DESC" }.into()
+        });
+        vars.insert("sort".into(), json!([sort]));
+        if let Some(y) = q.year.filter(|y| (1940..=2100).contains(y)) {
+            if manga {
+                // manga has no seasons, so its year is matched against the start date
+                decl.push_str(",$like:String");
+                args.push_str(",startDate_like:$like");
+                vars.insert("like".into(), json!(format!("{y}%")));
+            } else {
+                decl.push_str(",$year:Int");
+                args.push_str(",seasonYear:$year");
+                vars.insert("year".into(), json!(y));
+            }
+        }
+        let formats: &[&str] = if manga { &MANGA_FORMATS } else { &FORMATS };
+        if let Some(v) = pick(&q.format, formats) {
+            decl.push_str(",$format:MediaFormat");
+            args.push_str(",format:$format");
+            vars.insert("format".into(), json!(v));
+        }
+        if let Some(v) = q.genre.as_deref().filter(|g| {
+            g.len() < 40 && g.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '-')
+        }) {
+            decl.push_str(",$genre:String");
+            args.push_str(",genre:$genre");
+            vars.insert("genre".into(), json!(v));
+        }
+        if let Some(v) = pick(&q.status, &STATUSES) {
+            decl.push_str(",$status:MediaStatus");
+            args.push_str(",status:$status");
+            vars.insert("status".into(), json!(v));
+        }
+        if let Some(v) = search {
+            decl.push_str(",$search:String");
+            args.push_str(",search:$search");
+            vars.insert("search".into(), json!(v));
+        }
+        let query = format!(
+            "query({decl}){{Page(page:$page,perPage:30){{pageInfo{{hasNextPage}} media({args}){{{CARD}}}}}}}"
+        );
+        parse_media_page(&self.post_pub(&query, Value::Object(vars)).await?)
     }
 
     /// Episodes that aired before `now`, newest first.

@@ -6,9 +6,20 @@
   import { nav, openMedia, openSource, go } from './nav.svelte'
   import { errText } from './util'
   import { playCard } from './playback.svelte'
+  import { entryFor } from './session.svelte'
 
   // kept at module level so coming back from a detail page keeps your place
-  const st = $state({ kind: 'anime' as api.Kind, src: 'anilist', q: '', mode: 'popular' as 'popular' | 'latest' })
+  const st = $state({ kind: 'anime' as api.Kind, src: 'anilist', q: '', mode: 'popular' as 'popular' | 'latest', genre: '', year: '', format: '', status: '', sort: '', hideListed: false })
+
+  const GENRES = ['Action', 'Adventure', 'Comedy', 'Drama', 'Ecchi', 'Fantasy', 'Horror', 'Mahou Shoujo', 'Mecha', 'Music', 'Mystery', 'Psychological', 'Romance', 'Sci-Fi', 'Slice of Life', 'Sports', 'Supernatural', 'Thriller']
+  const FORMATS = $derived(st.kind === 'anime' ? [['TV', 'TV'], ['MOVIE', 'Movie'], ['OVA', 'OVA'], ['ONA', 'ONA'], ['SPECIAL', 'Special']] : [['MANGA', 'Manga'], ['NOVEL', 'Novel'], ['ONE_SHOT', 'One shot']])
+  const STATUSES = [['RELEASING', 'Airing'], ['FINISHED', 'Finished'], ['NOT_YET_RELEASED', 'Not yet out']]
+  const SORTS = [['POPULARITY_DESC', 'Most popular'], ['SCORE_DESC', 'Top rated'], ['TRENDING_DESC', 'Trending'], ['START_DATE_DESC', 'Newest'], ['FAVOURITES_DESC', 'Most loved'], ['TITLE_ROMAJI', 'A to Z']]
+  const thisYear = new Date().getFullYear()
+  const YEARS = Array.from({ length: thisYear + 2 - 1960 }, (_, i) => String(thisYear + 1 - i))
+  $effect(() => { st.kind; st.format = '' })
+  const filtered = $derived(!!(st.genre || st.year || st.format || st.status || st.sort || st.hideListed))
+  const clearFilters = () => { st.genre = st.year = st.format = st.status = st.sort = ''; st.hideListed = false }
 
   let items = $state<{ title: string; image: string | null; url: string; id?: number }[]>([])
   let page = $state(1)
@@ -32,10 +43,24 @@
     fixedFor = ''
     try {
       if (st.src === 'anilist') {
-        const r = q ? await api.search(q, st.kind) : await api.trending(st.kind)
-        if (my !== gen) return
-        items = r.map((m) => ({ title: m.title, image: m.cover_url, url: '', id: m.id }))
-        hasNext = false
+        if (q || filtered) {
+          const p = reset ? 1 : page + 1
+          const r = await api.browseFind({ kind: st.kind, search: q || undefined, genre: st.genre || undefined, year: st.year ? Number(st.year) : undefined, format: st.format || undefined, status: st.status || undefined, sort: st.sort || undefined, page: p })
+          if (my !== gen) return
+          let cards = r.cards.map((c) => c.media)
+          if (st.hideListed) cards = cards.filter((m) => !entryFor(m.id, m.kind))
+          // titles already on your list come first, in the order AniList ranked them
+          else if (q && !st.sort) cards = [...cards.filter((m) => entryFor(m.id, m.kind)), ...cards.filter((m) => !entryFor(m.id, m.kind))]
+          const add = cards.map((m) => ({ title: m.title, image: m.cover_url, url: '', id: m.id }))
+          items = reset ? add : [...items, ...add]
+          page = p
+          hasNext = r.has_next
+        } else {
+          const r = await api.trending(st.kind)
+          if (my !== gen) return
+          items = r.map((m) => ({ title: m.title, image: m.cover_url, url: '', id: m.id }))
+          hasNext = false
+        }
       } else {
         const p = reset ? 1 : page + 1
         let r = q ? await api.srcSearch(st.src, q, p) : st.mode === 'latest' ? await api.srcLatest(st.src, p) : await api.srcPopular(st.src, p)
@@ -65,7 +90,7 @@
   }
 
   $effect(() => {
-    st.kind; st.src; st.mode
+    st.kind; st.src; st.mode; st.genre; st.year; st.format; st.status; st.sort; st.hideListed
     const q = st.q
     const t = setTimeout(() => run(true), q.trim() ? 320 : 0)
     return () => clearTimeout(t)
@@ -101,6 +126,18 @@
     {/if}
   </div>
 
+  {#if st.src === 'anilist'}
+    <div class="filters" role="group" aria-label="Filters">
+      <select class="field" bind:value={st.genre} aria-label="Genre"><option value="">Any genre</option>{#each GENRES as g}<option value={g}>{g}</option>{/each}</select>
+      <select class="field" bind:value={st.year} aria-label="Year"><option value="">Any year</option>{#each YEARS as y}<option value={y}>{y}</option>{/each}</select>
+      <select class="field" bind:value={st.format} aria-label="Format"><option value="">Any format</option>{#each FORMATS as [v, l]}<option value={v}>{l}</option>{/each}</select>
+      <select class="field" bind:value={st.status} aria-label="Status"><option value="">Any status</option>{#each STATUSES as [v, l]}<option value={v}>{l}</option>{/each}</select>
+      <select class="field" bind:value={st.sort} aria-label="Sort by"><option value="">{st.q.trim() ? 'Best match' : 'Most popular'}</option>{#each SORTS as [v, l]}<option value={v}>{l}</option>{/each}</select>
+      <label class="chk"><input type="checkbox" bind:checked={st.hideListed} /> Hide my list</label>
+      {#if filtered}<button class="btn ghost" onclick={clearFilters}>Clear filters</button>{/if}
+    </div>
+  {/if}
+
   {#if mine.length === 0 && st.src === 'anilist'}
     <p class="hint dim"><Icon name="source" size={15} /> No {st.kind} sources installed. <button class="btn ghost" onclick={() => go('settings')}>Add one in Settings</button></p>
   {/if}
@@ -115,7 +152,7 @@
   {:else if loading && items.length === 0}
     <div class="grid">{#each Array(12) as _}<div class="skeleton" style="aspect-ratio: 2/3.3"></div>{/each}</div>
   {:else if !loading && items.length === 0}
-    <div class="empty"><h2>Nothing found</h2><p>Try a shorter title or another source.</p></div>
+    <div class="empty"><h2>Nothing found</h2><p>{filtered ? 'Nothing fits those filters. Loosen one of them.' : 'Try a shorter title or another source.'}</p></div>
   {/if}
 
   {#if fixedFor && !loading}<p class="hint dim">Nothing matched exactly, so these are results for “{fixedFor}”.</p>{/if}
@@ -133,6 +170,9 @@
   .bar { display: flex; gap: var(--s3); margin-bottom: var(--s5); flex-wrap: wrap; }
   .src { width: 250px; }
   .q { flex: 1; min-width: 200px; }
+  .filters { display: flex; gap: var(--s2); margin: calc(var(--s3) * -1) 0 var(--s5); flex-wrap: wrap; align-items: center; }
+  .filters .field { width: auto; min-width: 8.5rem; }
+  .chk { display: inline-flex; align-items: center; gap: var(--s2); font-size: 0.88rem; cursor: pointer; }
   .hint { display: flex; align-items: center; gap: var(--s2); margin-bottom: var(--s4); font-size: 0.88rem; }
   .busy { opacity: 0.6; transition: opacity 0.15s; }
   .more { display: flex; justify-content: center; padding: var(--s5); }

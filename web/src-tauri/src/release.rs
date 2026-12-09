@@ -2,7 +2,7 @@
 use koma_store::Store;
 use koma_store::watch::{Note, WatchRow};
 use koma_tracker::AniList;
-use koma_tracker::discover::{Card, CardPage, SeasonQuery};
+use koma_tracker::discover::{Card, CardPage, FindQuery, SeasonQuery};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
@@ -20,6 +20,12 @@ fn now() -> i64 {
 #[tauri::command]
 pub async fn browse_season(al: Tracker<'_>, query: SeasonQuery) -> Result<CardPage, String> {
     al.season(&query).await.map_err(|e| e.to_string())
+}
+
+/// Search with filters (genre, year, format, status, sort) for anime or manga, paged.
+#[tauri::command]
+pub async fn browse_find(al: Tracker<'_>, query: FindQuery) -> Result<CardPage, String> {
+    al.find(&query).await.map_err(|e| e.to_string())
 }
 
 /// Episodes that aired in the last days, newest first.

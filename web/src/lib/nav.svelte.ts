@@ -1,4 +1,4 @@
-export type PageId = 'home' | 'library' | 'browse' | 'discover' | 'chart' | 'films' | 'downloads' | 'settings'
+export type PageId = 'home' | 'library' | 'browse' | 'discover' | 'chart' | 'films' | 'downloads' | 'recap' | 'settings'
 export type Kind = 'anime' | 'manga'
 
 export type Route =
@@ -16,6 +16,7 @@ export const pages: { id: PageId; label: string; icon: string }[] = [
   { id: 'chart', label: 'Chart', icon: 'chart' },
   { id: 'films', label: 'Films', icon: 'films' },
   { id: 'downloads', label: 'Downloads', icon: 'downloads' },
+  { id: 'recap', label: 'Recap', icon: 'star' },
   { id: 'settings', label: 'Settings', icon: 'settings' },
 ]
 

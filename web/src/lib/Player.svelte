@@ -3,6 +3,7 @@
   import * as api from './api'
   import Icon from './Icon.svelte'
   import { player, playerPrefs, savePlayerPrefs, playerDefaults, SUB_FONTS } from './playerstate.svelte'
+  import { logPlayed } from './activity.svelte'
   import { prepareEpisode, rememberStream, forgetStreams, markWatched, playExternal, type PVideo, type Ctx } from './playback.svelte'
   import { stream, streamKind } from './stream'
   import { convertFileSrc } from '@tauri-apps/api/core'
@@ -370,6 +371,7 @@
     // counts as watched once the ending credits start (or at 85%, whichever comes first, but never before 60%)
     if (!watchedMarked && duration > 60 && time >= Math.max(duration * 0.6, Math.min(duration * 0.85, endsAt))) {
       watchedMarked = true
+      logPlayed(ctx?.media, number, duration / 60)
       markWatched(ctx, number)
     }
   })

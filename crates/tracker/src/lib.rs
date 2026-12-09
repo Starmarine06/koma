@@ -390,6 +390,7 @@ pub mod reco;
 
 const VIEWER_Q: &str = "query{Viewer{id name avatar{medium} mediaListOptions{scoreFormat}}}";
 const LISTS_Q: &str = "query($uid:Int,$type:MediaType){MediaListCollection(userId:$uid,type:$type){lists{entries{status progress updatedAt score(format:POINT_100) media{id type title{romaji english} coverImage{large} episodes chapters}}}}}";
+const WRAPPED_Q: &str = "query($uid:Int,$type:MediaType){MediaListCollection(userId:$uid,type:$type){lists{entries{status progress repeat score(format:POINT_100) updatedAt startedAt{year month day} completedAt{year month day} media{id type title{romaji english} coverImage{large} format episodes chapters duration genres studios(isMain:true){nodes{name}}}}}}}";
 const SCORE_Q: &str = "mutation($id:Int,$s:Int){SaveMediaListEntry(mediaId:$id,scoreRaw:$s){id score(format:POINT_100)}}";
 const SAVE_Q: &str = "mutation($id:Int,$p:Int,$s:MediaListStatus){SaveMediaListEntry(mediaId:$id,progress:$p,status:$s){id progress status}}";
 
@@ -563,6 +564,28 @@ impl AniList {
             .post(LISTS_Q, json!({ "uid": user_id, "type": type_str(kind) }))
             .await?;
         parse_lists(&body, kind)
+    }
+
+    /// Every entry on one of your lists with the dates, length, genres and studios a yearly recap needs, as AniList sent it.
+    pub async fn wrapped_entries(&self, user_id: u64, kind: MediaKind) -> Result<Vec<Value>, TrackerError> {
+        let body = self
+            .post(WRAPPED_Q, json!({ "uid": user_id, "type": type_str(kind) }))
+            .await?;
+        let lists = body
+            .pointer("/data/MediaListCollection/lists")
+            .and_then(Value::as_array)
+            .ok_or(TrackerError::Shape)?;
+        // a title can sit on a custom list as well as its status list: keep it once
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for e in lists.iter().filter_map(|l| l.get("entries").and_then(Value::as_array)).flatten() {
+            if let Some(id) = e.pointer("/media/id").and_then(Value::as_u64) {
+                if seen.insert(id) {
+                    out.push(e.clone());
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Set progress (and optionally status, e.g. CURRENT or COMPLETED) on your list.
