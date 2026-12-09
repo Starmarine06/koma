@@ -4136,7 +4136,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "koma-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4168,7 +4168,7 @@ dependencies = [
 
 [[package]]
 name = "koma-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -4178,7 +4178,7 @@ dependencies = [
 
 [[package]]
 name = "koma-engine"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -4198,7 +4198,7 @@ dependencies = [
 
 [[package]]
 name = "koma-ext"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "ego-tree",
@@ -4215,7 +4215,7 @@ dependencies = [
 
 [[package]]
 name = "koma-native"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "image",
@@ -4234,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "koma-store"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "koma-core",
  "rusqlite",
@@ -4243,7 +4243,7 @@ dependencies = [
 
 [[package]]
 name = "koma-tracker"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "koma-core",

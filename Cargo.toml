@@ -4,7 +4,7 @@ members = ["crates/core", "crates/tracker", "crates/store", "crates/ext", "crate
 
 [workspace.package]
 edition = "2024"
-version = "0.1.1"
+version = "0.2.0"
 
 # Debug builds run the recommender's scoring and the cache compression unoptimised, which is many times slower than a release build.
 [profile.dev.package.koma-tracker]
