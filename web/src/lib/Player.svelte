@@ -117,6 +117,8 @@
       if (my !== token) return
       fromSaved = !!prep.cached; remembered = false
       videos = prep.videos; vIdx = prep.pick; number = prep.number; key = prep.key; via = prep.via
+      // starting episode n means n-1 is done, so the list keeps up when episodes are watched back to back
+      if (prep.number > 1) markWatched(ctx, Math.ceil(prep.number) - 1)
       skips = []; skipsRequested = false; skippedAuto.clear()
       applySourceSkips()
       resumeAt = await api.resumeGet(key).catch(() => 0)
