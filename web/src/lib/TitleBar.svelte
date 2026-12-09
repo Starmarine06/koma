@@ -21,6 +21,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <header class="bar" data-tauri-drag-region ondblclick={() => win.toggleMaximize()}>
   <div class="left" data-tauri-drag-region>
+    <img class="logo" src="/favicon.svg" alt="" width="20" height="20" data-tauri-drag-region draggable="false" />
     <span class="mark legend" data-tauri-drag-region>Koma</span>
   </div>
   <button class="find" onclick={search} aria-label="Search" data-tick={nav.focusSearch}>
@@ -43,6 +44,7 @@
     background: var(--shell); flex: none;
   }
   .left { display: flex; align-items: center; gap: 2px; padding-left: var(--s4); height: 100%; }
+  .logo { margin-right: var(--s2); border-radius: 5px; pointer-events: none; }
   .mark { font-size: 0.95rem; font-weight: 700; letter-spacing: 0.14em; color: var(--accent); margin-right: var(--s4); }
   .find {
     display: flex; align-items: center; gap: var(--s2); height: 28px; padding: 0 var(--s3); border-radius: 99px; height: 32px;

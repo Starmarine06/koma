@@ -103,41 +103,120 @@
     ? `${fmt(r.logged)} of ${fmt(r.logged + r.estimated)} counted by Koma as you watched; the rest comes from the dates on your AniList.`
     : '')
 
-  // ---- share card ----
+  // ---- share card: a manga page, drawn on a canvas ----
+  const INK = '#15110f', PAPER = '#f5f0e6'
+  const DISPLAY = 'Impact, "Arial Black", system-ui, sans-serif'
   function drawCard(): HTMLCanvasElement {
-    const W = 1080, H = 1350
+    const W = 1080, H = 1350, B = 10 // page size and panel border
     const c = document.createElement('canvas')
     c.width = W; c.height = H
     const g = c.getContext('2d')!
     const css = getComputedStyle(document.documentElement)
-    const accent = css.getPropertyValue('--accent').trim() || '#2ee6c8'
-    g.fillStyle = '#0e1517'; g.fillRect(0, 0, W, H)
-    // the panel motif from the logo, loud and cropped
-    g.fillStyle = accent; g.globalAlpha = 0.16
-    g.beginPath(); g.roundRect(620, -60, 520, 520, 60); g.fill()
-    g.globalAlpha = 0.08; g.beginPath(); g.roundRect(-80, 900, 560, 560, 60); g.fill()
-    g.globalAlpha = 1
-    g.fillStyle = '#e9f8f5'; g.textBaseline = 'alphabetic'
-    g.font = '600 40px system-ui, sans-serif'; g.fillStyle = accent
-    g.fillText(`KOMA RECAP ${r.year}`, 80, 130)
-    g.fillStyle = '#e9f8f5'
-    g.font = '800 200px system-ui, sans-serif'
-    g.fillText(r.hours >= 1 ? fmt(Math.round(r.hours)) : '0', 80, 360)
-    g.font = '500 48px system-ui, sans-serif'; g.fillStyle = '#a9c4c0'
-    g.fillText(`hours of anime · ${fmt(r.episodes)} episodes${r.chapters ? ` · ${fmt(r.chapters)} chapters` : ''}`, 80, 430)
-    g.fillStyle = accent; g.font = '700 38px system-ui, sans-serif'; g.fillText('TOP SHOWS', 80, 560)
-    g.fillStyle = '#e9f8f5'; g.font = '600 50px system-ui, sans-serif'
-    r.topShows.slice(0, 5).forEach((s, i) => {
-      let t = s.title
-      while (g.measureText(`${i + 1}  ${t}`).width > 920 && t.length > 4) t = t.slice(0, -2)
-      g.fillText(`${i + 1}  ${t === s.title ? t : t + '…'}`, 80, 640 + i * 78)
+    const hue = Number(css.getPropertyValue('--hue')) || 195
+    const spot = `oklch(0.84 0.15 ${hue})`
+    const spot2 = `oklch(0.8 0.16 ${(hue + 150) % 360})`
+
+    const fit = (text: string, max: number, size: number, weight = '', family = DISPLAY) => {
+      let s = size
+      g.font = `${weight} ${s}px ${family}`
+      while (g.measureText(text).width > max && s > 14) { s -= 2; g.font = `${weight} ${s}px ${family}` }
+      return s
+    }
+    const panel = (x: number, y: number, w: number, h: number, fill = PAPER, skew = 0) => {
+      g.save()
+      g.beginPath()
+      g.moveTo(x + skew, y); g.lineTo(x + w, y); g.lineTo(x + w - skew, y + h); g.lineTo(x, y + h); g.closePath()
+      g.fillStyle = fill; g.fill()
+      g.lineWidth = B; g.strokeStyle = INK; g.lineJoin = 'miter'; g.stroke()
+      g.restore()
+    }
+    const dots = (x: number, y: number, w: number, h: number, step = 14, r = 3.2, fade: 'right' | 'bottom' | 'none' = 'none') => {
+      g.save(); g.beginPath(); g.rect(x, y, w, h); g.clip(); g.fillStyle = INK
+      for (let yy = y, row = 0; yy < y + h; yy += step, row++) {
+        for (let xx = x + (row % 2 ? step / 2 : 0); xx < x + w; xx += step) {
+          const t = fade === 'right' ? (xx - x) / w : fade === 'bottom' ? (yy - y) / h : 0.5
+          const rr = r * (fade === 'none' ? 1 : 0.15 + t)
+          g.beginPath(); g.arc(xx, yy, rr, 0, Math.PI * 2); g.fill()
+        }
+      }
+      g.restore()
+    }
+    const burst = (cx: number, cy: number, x: number, y: number, w: number, h: number, rays = 70) => {
+      g.save(); g.beginPath(); g.rect(x, y, w, h); g.clip(); g.fillStyle = INK
+      for (let i = 0; i < rays; i++) {
+        const a = (i / rays) * Math.PI * 2, d = Math.PI / rays * 0.55
+        g.beginPath(); g.moveTo(cx + Math.cos(a - d) * 900, cy + Math.sin(a - d) * 900); g.lineTo(cx + Math.cos(a + d) * 900, cy + Math.sin(a + d) * 900)
+        g.lineTo(cx + Math.cos(a) * 190, cy + Math.sin(a) * 190); g.closePath(); g.fill()
+      }
+      g.restore()
+    }
+    const text = (t: string, x: number, y: number, size: number, color = INK, weight = '', family = DISPLAY, align: CanvasTextAlign = 'left') => {
+      g.font = `${weight} ${size}px ${family}`; g.fillStyle = color; g.textAlign = align; g.fillText(t, x, y)
+    }
+    const outlined = (t: string, x: number, y: number, size: number, fill: string, align: CanvasTextAlign = 'left') => {
+      g.font = `${size}px ${DISPLAY}`; g.textAlign = align; g.lineJoin = 'round'
+      g.lineWidth = size * 0.16; g.strokeStyle = INK; g.strokeText(t, x, y); g.fillStyle = fill; g.fillText(t, x, y)
+    }
+
+    g.fillStyle = PAPER; g.fillRect(0, 0, W, H)
+    const M = 36 // page margin, then 18px gutters
+
+    // panel 1: the big number, with a speed-line burst
+    panel(M, M, W - 2 * M, 470, PAPER)
+    burst(W * 0.5, M + 250, M + B / 2, M + B / 2, W - 2 * M - B, 470 - B, 64)
+    g.save(); g.beginPath(); g.ellipse(W / 2, M + 250, 360, 190, 0, 0, Math.PI * 2); g.fillStyle = PAPER; g.fill(); g.restore()
+    const hrs = fmt(Math.round(r.hours))
+    const s1 = fit(hrs, 520, 270)
+    outlined(hrs, W / 2, M + 330, s1, spot, 'center')
+    text(`HOURS OF ANIME IN ${r.year}`, W / 2, M + 395, 40, INK, '', DISPLAY, 'center')
+    g.save(); g.translate(W - M - 120, M + 90); g.rotate(0.2); outlined('DON!', 0, 0, 88, spot2, 'center'); g.restore()
+    // caption box
+    g.fillStyle = PAPER; g.fillRect(M + 24, M + 24, 330, 56); g.lineWidth = 6; g.strokeStyle = INK; g.strokeRect(M + 24, M + 24, 330, 56)
+    text('KOMA RECAP', M + 44, M + 64, 34)
+
+    // panel 2: the top five as slanted strips
+    const y2 = M + 470 + 18
+    panel(M, y2, W - 2 * M, 440, PAPER)
+    dots(M + B / 2, y2 + B / 2, W - 2 * M - B, 440 - B, 16, 3, 'right')
+    r.topShows.slice(0, 5).forEach((t, i) => {
+      const sy = y2 + 24 + i * 80
+      panel(M + 28, sy, W - 2 * M - 56, 64, PAPER, 14)
+      g.fillStyle = i === 0 ? spot : INK
+      g.fillRect(M + 28 + 6, sy + 5, 64, 54)
+      text(String(i + 1), M + 28 + 38, sy + 46, 44, i === 0 ? INK : PAPER, '', DISPLAY, 'center')
+      const label = t.title
+      const fs = fit(label, W - 2 * M - 56 - 200, 34, 'bold', 'system-ui, sans-serif')
+      text(label, M + 28 + 90, sy + 43, fs, INK, 'bold', 'system-ui, sans-serif')
+      text(`${fmt(Math.round(t.minutes / 60))}H`, W - M - 28 - 22, sy + 43, 32, INK, '', DISPLAY, 'right')
     })
-    const y = 1080
-    g.fillStyle = accent; g.font = '700 38px system-ui, sans-serif'; g.fillText('TOP GENRE', 80, y)
-    g.fillStyle = '#e9f8f5'; g.font = '700 64px system-ui, sans-serif'; g.fillText(r.genres[0]?.name ?? 'Everything', 80, y + 76)
-    g.fillStyle = accent; g.font = '700 38px system-ui, sans-serif'; g.fillText('YOU ARE', 560, y)
-    g.fillStyle = '#e9f8f5'; g.font = '700 50px system-ui, sans-serif'; g.fillText(r.persona.name, 560, y + 76)
-    g.fillStyle = '#6f8c88'; g.font = '500 32px system-ui, sans-serif'; g.fillText('made with Koma', 80, 1290)
+
+    // panel 3 and 4: favourite genre, and who you are
+    const y3 = y2 + 440 + 18
+    const h3 = H - M - y3
+    const wL = (W - 2 * M - 18) * 0.46
+    panel(M, y3, wL, h3, spot)
+    text('TOP GENRE', M + 28, y3 + 52, 34)
+    const gname = (r.genres[0]?.name ?? 'Everything').toUpperCase()
+    const gs = fit(gname, wL - 56, 84)
+    text(gname, M + 28, y3 + 150, gs)
+    text(`${r.genres[0] ? Math.round(r.genres[0].share * 100) : 0}% OF YOUR TIME`, M + 28, y3 + 200, 30)
+    text(`${fmt(r.episodes)} EPISODES${r.chapters ? ` · ${fmt(r.chapters)} CH` : ''}`, M + 28, y3 + h3 - 28, 28)
+    const xR = M + wL + 18
+    const wR = W - M - xR
+    panel(xR, y3, wR, h3, PAPER)
+    text('THIS YEAR YOU WERE', xR + 28, y3 + 52, 32)
+    const pn = r.persona.name.replace(/^The /, 'THE ').toUpperCase()
+    const ps = fit(pn, wR - 56, 70)
+    text(pn, xR + 28, y3 + 132, ps)
+    g.font = `500 30px system-ui, sans-serif`
+    // the line, wrapped
+    const words = r.persona.line.split(' '); let line = '', ly = y3 + 190
+    for (const w of words) {
+      if (g.measureText(line + w).width > wR - 56) { text(line, xR + 28, ly, 30, INK, '500', 'system-ui, sans-serif'); line = ''; ly += 38 }
+      line += w + ' '
+    }
+    text(line, xR + 28, ly, 30, INK, '500', 'system-ui, sans-serif')
+    text('TO BE CONTINUED…', W - M - 24, y3 + h3 - 26, 30, INK, '', DISPLAY, 'right')
     return c
   }
   const blob = () => new Promise<Blob>((res, rej) => drawCard().toBlob((b) => (b ? res(b) : rej(new Error('Couldn’t draw the card'))), 'image/png'))
@@ -154,105 +233,146 @@
       toast('Saved to ' + path, 'ok', 5000)
     } catch (e) { toast('Couldn’t save: ' + errText(e), 'error') }
   }
+  /** Big names shrink as they get longer so they stay inside their panel. */
+  const big = (t: string) => `font-size: ${t.length <= 7 ? 19 : t.length <= 10 ? 15 : t.length <= 15 ? 11 : 8.5}cqw`
+  const sfx = ['DON!', 'ZUUN!', 'BAAN!', 'DOKI!', 'GOGOGO', 'KYAA!']
 </script>
 
-<div class="page">
+<div class="page recap">
   <div class="page-head">
     <h1>Recap</h1>
     <select class="field yr" bind:value={year} aria-label="Year">{#each years as y}<option value={y}>{y}</option>{/each}</select>
   </div>
 
   {#if loading}
-    <div class="skeleton" style="height: 14rem; border-radius: var(--radius, 12px)"></div>
+    <div class="skeleton" style="height: 18rem; max-width: 40rem; border-radius: 6px"></div>
   {:else if failed}
     <div class="empty panel"><Icon name="alert" size={22} /><h2>Couldn’t reach AniList</h2><p class="err selectable">{failed}</p><button class="btn" onclick={load}><Icon name="refresh" size={16} /> Try again</button></div>
   {:else if !unlocked}
-    <div class="empty panel">
-      <Icon name="star" size={26} />
-      <h2>Your {year} recap opens on 1 December</h2>
-      <p>{daysToOpen === 1 ? 'Tomorrow.' : `${daysToOpen} days to go.`} Keep watching and reading: Koma counts every episode and chapter until then.</p>
-    </div>
+    <section class="cover locked">
+      <div class="rays" aria-hidden="true"></div>
+      <div class="cap">Next chapter</div>
+      <h2 class="title"><span>{year}</span> recap</h2>
+      <p class="line">Opens on 1 December. {daysToOpen === 1 ? 'Tomorrow.' : `${daysToOpen} days to go.`}</p>
+      <p class="sub">Keep watching and reading. Koma counts every episode and chapter until then.</p>
+      <b class="sfx" aria-hidden="true">…</b>
+    </section>
   {:else if r.empty}
     <div class="empty">
       <h2>Nothing to recap for {year} yet</h2>
       <p>{session.user ? 'Watch or read something and it shows up here.' : 'Sign in to AniList to bring in your past years, or just watch in Koma and it starts counting.'}</p>
     </div>
   {:else}
-    <section class="hero panel">
-      <small class="legend">Your {r.year}</small>
-      <p class="big">{fmt(Math.round(r.hours))}<span> hours</span></p>
-      <p class="dim">{fmt(r.episodes)} episodes across {fmt(r.titles)} shows{r.chapters ? `, plus ${fmt(r.chapters)} chapters of manga` : ''}.</p>
-      <p class="persona"><b>{r.persona.name}</b> {r.persona.line}</p>
+    <section class="cover">
+      <div class="rays" aria-hidden="true"></div>
+      <div class="cap">Koma Recap · {r.year}</div>
+      <div class="hero-num"><span class="n">{fmt(Math.round(r.hours))}</span><span class="u">hours</span></div>
+      <b class="sfx" aria-hidden="true">DON!</b>
+      <div class="strip">
+        <div><b>{fmt(r.episodes)}</b><span>episodes</span></div>
+        <div><b>{fmt(r.titles)}</b><span>shows</span></div>
+        {#if r.chapters}<div><b>{fmt(r.chapters)}</b><span>chapters</span></div>{:else if r.completed}<div><b>{fmt(r.completed)}</b><span>finished</span></div>{/if}
+      </div>
+      <p class="persona"><b>{r.persona.name}.</b> {r.persona.line}</p>
       <div class="acts">
-        <button class="btn primary" onclick={start}><Icon name="play" size={16} /> Play my recap</button>
+        <button class="btn go" onclick={start}><Icon name="play" size={16} /> Read my recap</button>
         <button class="btn" onclick={copyCard}>Copy share card</button>
         <button class="btn ghost" onclick={saveCard}>Save as image</button>
       </div>
-      {#if note}<p class="dim small">{note}</p>{/if}
+      {#if note}<p class="foot">{note}</p>{/if}
     </section>
   {/if}
 </div>
 
 {#if playing && unlocked && slides.length}
   {@const s = slides[slide]}
-  <div class="story tone{s.tone}" role="dialog" aria-modal="true" aria-label="{r.year} recap" tabindex="-1" bind:this={box} onkeydown={key} onclick={tap}>
+  {@const pop = sfx[slide % sfx.length]}
+  <div class="story" role="dialog" aria-modal="true" aria-label="{r.year} recap" tabindex="-1" bind:this={box} onkeydown={key} onclick={tap}>
     <div class="bars" aria-hidden="true">
-      {#each slides as _, i}<span class:done={i < slide} class:cur={i === slide}><i style:animation-duration="{SLIDE_MS}ms" class:run={i === slide && slide < slides.length - 1}></i></span>{/each}
+      {#each slides as _, i}<span class:done={i < slide}><i style:animation-duration="{SLIDE_MS}ms" class:run={i === slide && slide < slides.length - 1}></i></span>{/each}
     </div>
     <button class="x" onclick={stop} aria-label="Close recap"><Icon name="close" size={22} /></button>
+    <div class="folio" aria-hidden="true">{slide + 1}/{slides.length}</div>
 
     {#key slide}
-      <div class="slide">
+      <div class="sheet t{s.tone % 3}">
         {#if s.id === 'intro'}
-          <small>Your {r.year}</small>
-          <h2>in anime<br />and manga</h2>
-          <p>Let’s see what you were up to.</p>
+          <div class="pn full burst" style="--d:0ms">
+            <div class="rays" aria-hidden="true"></div>
+            <div class="plate">
+              <small>Chapter {r.year}</small>
+              <h2><span class="yr-big">{r.year}</span><span class="in">in anime{r.chapters ? ' & manga' : ''}</span></h2>
+            </div>
+            <img class="seal" src="/favicon.svg" alt="" />
+          </div>
+          <div class="cap-box" style="--d:350ms">Let’s see what you were up to.</div>
         {:else if s.id === 'hours'}
-          <small>You spent</small>
-          <p class="num">{fmt(Math.round(r.hours))}</p>
-          <h2>hours watching</h2>
-          <p>That’s {unit}{r.hours >= 24 ? `, or ${fmt(r.episodes)} episodes` : ''}.</p>
+          <div class="pn full burst" style="--d:0ms">
+            <div class="rays" aria-hidden="true"></div>
+            <div class="plate center">
+              <span class="num">{fmt(Math.round(r.hours))}</span>
+              <span class="cap-line">hours watching</span>
+            </div>
+            <b class="sfx">{pop}</b>
+          </div>
+          <div class="cap-box" style="--d:350ms">That’s {unit}.{r.hours >= 24 ? ` ${fmt(r.episodes)} episodes.` : ''}</div>
         {:else if s.id === 'top'}
-          <small>Your number one</small>
-          {#if r.topShows[0].cover}<img class="cover" src={api.img(r.topShows[0].cover)} alt="" />{/if}
-          <h2>{r.topShows[0].title}</h2>
-          <p>{fmt(r.topShows[0].units)} episodes, about {fmt(Math.round(r.topShows[0].minutes / 60))} hours of your year.</p>
+          <div class="pn tall tone" style="--d:0ms">
+            <div class="dots" aria-hidden="true"></div>
+            {#if r.topShows[0].cover}<img class="poster" src={api.img(r.topShows[0].cover)} alt="" />{/if}
+            <div class="tag">No. 1</div>
+          </div>
+          <div class="pn bubble-panel" style="--d:300ms">
+            <div class="bubble"><b>{r.topShows[0].title}</b></div>
+            <p class="meta">{fmt(r.topShows[0].units)} episodes. About {fmt(Math.round(r.topShows[0].minutes / 60))} hours of your year.</p>
+          </div>
         {:else if s.id === 'list'}
-          <small>Your top five</small>
-          <ol class="rank">{#each r.topShows as t, i}<li style:animation-delay="{i * 120}ms"><b>{i + 1}</b><span>{t.title}</span><em>{fmt(Math.round(t.minutes / 60))}h</em></li>{/each}</ol>
+          <div class="cap-box top" style="--d:0ms">Your top five</div>
+          <ol class="strips">{#each r.topShows as t, i}<li style:--d="{120 + i * 110}ms" class:first={i === 0}><b>{i + 1}</b><span>{t.title}</span><em>{fmt(Math.round(t.minutes / 60))}h</em></li>{/each}</ol>
         {:else if s.id === 'genres'}
-          <small>What you reach for</small>
-          <h2>{r.genres[0].name}</h2>
-          <ul class="bars-h">{#each r.genres as g, i}<li style:animation-delay="{i * 120}ms"><span>{g.name}</span><div><i style:width="{Math.max(6, g.share * 100 / r.genres[0].share)}%"></i></div><em>{Math.round(g.share * 100)}%</em></li>{/each}</ul>
+          <div class="cap-box top" style="--d:0ms">What you reach for</div>
+          <div class="pn wide tone" style="--d:150ms"><div class="dots" aria-hidden="true"></div><h2 class="giant" style={big(r.genres[0].name)}>{r.genres[0].name}</h2></div>
+          <ul class="meters">{#each r.genres as g, i}<li style:--d="{300 + i * 100}ms"><span>{g.name}</span><div><i style:width="{Math.max(6, g.share * 100 / r.genres[0].share)}%"></i></div><em>{Math.round(g.share * 100)}%</em></li>{/each}</ul>
         {:else if s.id === 'months'}
-          <small>Your busiest month</small>
-          <h2>{monthName(r.busiestMonth!)}</h2>
-          <div class="chart" aria-hidden="true">{#each r.months as m, i}<div class="col" class:peak={i === r.busiestMonth}><i style:height="{Math.max(3, (m / maxMonth) * 100)}%"></i><span>{monthName(i).slice(0, 1)}</span></div>{/each}</div>
+          <div class="cap-box top" style="--d:0ms">Your busiest month</div>
+          <div class="pn wide short" style="--d:150ms"><h2 class="giant" style={big(monthName(r.busiestMonth!))}>{monthName(r.busiestMonth!)}</h2></div>
+          <div class="pn chart" style="--d:300ms" aria-hidden="true">{#each r.months as m, i}<div class="col" class:peak={i === r.busiestMonth}><i style:height="{Math.max(4, (m / maxMonth) * 100)}%"></i><span>{monthName(i).slice(0, 1)}</span></div>{/each}</div>
         {:else if s.id === 'day'}
-          <small>Your biggest day</small>
-          <h2>{r.busiestDay!.date}</h2>
-          <p>{r.busiestDay!.episodes} episodes in one day.{r.favouriteWeekday ? ` You’re a ${r.favouriteWeekday} person.` : ''}</p>
+          <div class="pn full burst" style="--d:0ms">
+            <div class="rays" aria-hidden="true"></div>
+            <div class="plate center"><span class="cap-line">Your biggest day</span><span class="num mid">{r.busiestDay!.date}</span></div>
+            <b class="sfx">{pop}</b>
+          </div>
+          <div class="cap-box" style="--d:350ms">{r.busiestDay!.episodes} episodes in one day.{r.favouriteWeekday ? ` You’re a ${r.favouriteWeekday} person.` : ''}</div>
         {:else if s.id === 'studio'}
-          <small>Studio you kept coming back to</small>
-          <h2>{r.studios[0].name}</h2>
-          <p>{Math.round(r.studios[0].share * 100)}% of your watch time.</p>
+          <div class="cap-box top" style="--d:0ms">The studio you kept coming back to</div>
+          <div class="pn wide tone" style="--d:150ms"><div class="dots" aria-hidden="true"></div><h2 class="giant" style={big(r.studios[0].name)}>{r.studios[0].name}</h2></div>
+          <div class="cap-box" style="--d:350ms">{Math.round(r.studios[0].share * 100)}% of your watch time.</div>
         {:else if s.id === 'manga'}
-          <small>On the reading side</small>
-          <p class="num">{fmt(r.chapters)}</p>
-          <h2>chapters read</h2>
-          {#if r.topManga[0]}<p>Most read: {r.topManga[0].title}</p>{/if}
+          <div class="pn full burst" style="--d:0ms">
+            <div class="rays" aria-hidden="true"></div>
+            <div class="plate center"><span class="num">{fmt(r.chapters)}</span><span class="cap-line">chapters read</span></div>
+          </div>
+          {#if r.topManga[0]}<div class="cap-box" style="--d:350ms">Most read: {r.topManga[0].title}</div>{/if}
         {:else if s.id === 'persona'}
-          <small>This year you were</small>
-          <h2>{r.persona.name}</h2>
-          <p>{r.persona.line}</p>
-          {#if r.avgScore}<p class="dim">You score about {r.avgScore}/10 on what you finish.</p>{/if}
+          <div class="cap-box top" style="--d:0ms">Character profile</div>
+          <div class="pn wide tone" style="--d:150ms"><div class="dots" aria-hidden="true"></div><h2 class="giant" style={big(r.persona.name)}>{r.persona.name}</h2></div>
+          <div class="pn bubble-panel" style="--d:300ms"><div class="bubble"><b>{r.persona.line}</b></div></div>
+          <ul class="stats" style="--d:450ms">
+            <li><span>Hours</span><b>{fmt(Math.round(r.hours))}</b></li>
+            <li><span>Shows</span><b>{fmt(r.titles)}</b></li>
+            <li><span>Finished</span><b>{fmt(r.completed)}</b></li>
+            {#if r.avgScore}<li><span>Avg score</span><b>{r.avgScore}/10</b></li>{/if}
+          </ul>
         {:else}
-          <small>That’s a wrap</small>
-          <h2>Share it?</h2>
-          <div class="acts">
-            <button class="btn primary" onclick={copyCard}>Copy card</button>
+          <div class="pn full burst end" style="--d:0ms">
+            <div class="rays" aria-hidden="true"></div>
+            <div class="plate center"><h2 class="giant">To be<br />continued…</h2></div>
+          </div>
+          <div class="acts" style="--d:350ms">
+            <button class="btn go" onclick={copyCard}>Copy card</button>
             <button class="btn" onclick={saveCard}>Save image</button>
-            <button class="btn ghost" onclick={() => (slide = 0)}><Icon name="replay" size={16} /> Replay</button>
+            <button class="btn ghost" onclick={() => (slide = 0)}><Icon name="replay" size={16} /> Read again</button>
           </div>
         {/if}
       </div>
@@ -261,55 +381,130 @@
 {/if}
 
 <style>
-  .yr { width: auto; min-width: 6rem; }
-  .hero { padding: var(--s6, 2rem); display: grid; gap: var(--s3); max-width: 44rem; }
-  .big { margin: 0; font-size: clamp(3.5rem, 9vw, 6rem); font-weight: 800; line-height: 1; letter-spacing: -0.03em; }
-  .big span { font-size: 1.25rem; font-weight: 600; letter-spacing: 0; margin-left: 0.4rem; color: var(--dim, inherit); }
-  .persona { margin: 0; }
-  .acts { display: flex; flex-wrap: wrap; gap: var(--s3); margin-top: var(--s2); }
-  .small { font-size: 0.8rem; margin: 0; }
+  /* One ink, one paper, a spot colour from the user's accent. Sizes inside a page use cqw so a page scales as a whole. */
+  .recap, .story { --ink: #15110f; --paper: #f5f0e6; --spot: oklch(0.84 0.15 var(--hue, 195)); --spot2: oklch(0.8 0.16 calc(var(--hue, 195) + 150)); --display: Impact, 'Arial Black', system-ui, sans-serif; }
   p { margin: 0; }
+  .yr { width: auto; min-width: 6rem; }
 
-  .story { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: 4rem 2rem 2rem; color: #fff; outline: none; cursor: pointer; overflow: hidden; animation: fade 0.2s; background: var(--bg, #0e1517); }
-  .tone0 { background: linear-gradient(160deg, oklch(0.3 0.09 var(--hue, 190)), oklch(0.14 0.03 var(--hue, 190))); }
-  .tone1 { background: linear-gradient(160deg, oklch(0.34 0.12 calc(var(--hue, 190) + 40)), oklch(0.15 0.04 var(--hue, 190))); }
-  .tone2 { background: linear-gradient(160deg, oklch(0.3 0.1 calc(var(--hue, 190) - 50)), oklch(0.14 0.03 var(--hue, 190))); }
-  .tone3 { background: linear-gradient(160deg, oklch(0.32 0.11 calc(var(--hue, 190) + 90)), oklch(0.14 0.03 var(--hue, 190))); }
-  .tone4 { background: linear-gradient(160deg, oklch(0.3 0.1 calc(var(--hue, 190) + 150)), oklch(0.14 0.03 var(--hue, 190))); }
-  .tone5 { background: linear-gradient(160deg, oklch(0.33 0.1 calc(var(--hue, 190) - 100)), oklch(0.14 0.03 var(--hue, 190))); }
-  .tone6 { background: linear-gradient(160deg, oklch(0.31 0.12 calc(var(--hue, 190) + 200)), oklch(0.14 0.03 var(--hue, 190))); }
-  .bars { position: absolute; top: 1rem; left: 1.5rem; right: 4rem; display: flex; gap: 6px; }
-  .bars span { flex: 1; height: 4px; border-radius: 2px; background: oklch(1 0 0 / 0.25); overflow: hidden; }
+  /* ---- the recap page: a magazine cover ---- */
+  .cover { position: relative; max-width: 46rem; padding: 1.6rem 1.8rem 1.4rem; background: var(--paper); color: var(--ink); border: 5px solid var(--ink); box-shadow: 8px 8px 0 var(--spot); overflow: hidden; display: grid; gap: 1rem; }
+  .cover > * { position: relative; z-index: 1; }
+  .rays { position: absolute !important; inset: -40%; z-index: 0 !important; background: repeating-conic-gradient(from 0deg at 50% 50%, var(--ink) 0 1.1deg, transparent 1.1deg 5deg); -webkit-mask-image: radial-gradient(circle at 50% 50%, transparent 22%, #000 62%); mask-image: radial-gradient(circle at 50% 50%, transparent 22%, #000 62%); opacity: 0.9; }
+  .cover .rays { inset: -60% -20%; opacity: 0.16; }
+  .cap { justify-self: start; background: var(--paper); border: 4px solid var(--ink); padding: 0.25rem 0.7rem; font-family: var(--display); font-size: 1.05rem; letter-spacing: 0.08em; text-transform: uppercase; }
+  .hero-num { display: flex; align-items: baseline; gap: 0.7rem; }
+  .hero-num .n { font-family: var(--display); font-size: clamp(5rem, 15vw, 9.5rem); line-height: 0.9; color: var(--spot); -webkit-text-stroke: 5px var(--ink); paint-order: stroke fill; text-shadow: 6px 6px 0 var(--ink); }
+  .hero-num .u { font-family: var(--display); font-size: 1.9rem; text-transform: uppercase; }
+  .sfx { position: absolute !important; right: 1.2rem; top: 3.2rem; font-family: var(--display); font-size: 3.2rem; color: var(--spot2); -webkit-text-stroke: 3px var(--ink); paint-order: stroke fill; transform: rotate(9deg); letter-spacing: 0.02em; }
+  .strip { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 0.7rem; }
+  .strip div { border: 4px solid var(--ink); padding: 0.5rem 0.7rem; display: grid; background: var(--paper); transform: skewX(-4deg); }
+  .strip b { font-family: var(--display); font-size: 1.9rem; font-weight: 400; line-height: 1.1; }
+  .strip span { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.1em; font-weight: 700; }
+  .cover .persona { font-size: 1.05rem; }
+  .cover .persona b { font-family: var(--display); font-weight: 400; text-transform: uppercase; letter-spacing: 0.03em; }
+  .acts { display: flex; flex-wrap: wrap; gap: 0.7rem; }
+  .cover .btn { background: var(--paper); color: var(--ink); border: 4px solid var(--ink); border-radius: 0; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; box-shadow: 4px 4px 0 var(--ink); }
+  .cover .btn:hover { transform: translate(-2px, -2px); box-shadow: 6px 6px 0 var(--ink); }
+  .cover .btn:active { transform: translate(3px, 3px); box-shadow: 1px 1px 0 var(--ink); }
+  .cover .btn.go { background: var(--spot); }
+  .foot { font-size: 0.78rem; opacity: 0.7; }
+  .locked { text-align: left; }
+  .locked .title { margin: 0; font-family: var(--display); font-weight: 400; font-size: clamp(2.6rem, 8vw, 4.6rem); text-transform: uppercase; line-height: 0.95; }
+  .locked .title span { color: var(--spot); -webkit-text-stroke: 4px var(--ink); paint-order: stroke fill; }
+  .locked .line { font-family: var(--display); font-size: 1.5rem; }
+  .locked .sub { font-size: 0.95rem; }
+
+  /* ---- the story: you read a manga page on a dark desk ---- */
+  .story { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; background: oklch(0.1 0.01 var(--hue, 195) / 0.96); outline: none; cursor: pointer; animation: fade 0.2s; }
+  .bars { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); width: min(92vw, 44rem); display: flex; gap: 5px; z-index: 3; }
+  .bars span { flex: 1; height: 5px; background: oklch(1 0 0 / 0.22); overflow: hidden; }
   .bars span.done i { width: 100%; }
-  .bars i { display: block; height: 100%; width: 0; background: #fff; }
+  .bars i { display: block; height: 100%; width: 0; background: var(--spot); }
   .bars i.run { animation: fill linear forwards; }
-  .x { position: absolute; top: 0.6rem; right: 1rem; background: none; border: 0; color: inherit; cursor: pointer; padding: 0.4rem; border-radius: 50%; }
-  .x:hover { background: oklch(1 0 0 / 0.15); }
-  .slide { display: grid; gap: 1rem; justify-items: center; text-align: center; max-width: 36rem; width: 100%; animation: rise 0.45s var(--ease, ease-out); }
-  .slide small { font-size: 0.95rem; letter-spacing: 0.12em; text-transform: uppercase; opacity: 0.8; }
-  .slide h2 { margin: 0; font-size: clamp(2rem, 6vw, 3.4rem); line-height: 1.05; letter-spacing: -0.02em; }
-  .slide p { font-size: 1.15rem; opacity: 0.9; }
-  .num { font-size: clamp(5rem, 18vw, 9rem); font-weight: 800; line-height: 0.95; letter-spacing: -0.04em; }
-  .cover { width: min(13rem, 50vw); aspect-ratio: 2/3; object-fit: cover; border-radius: 12px; box-shadow: 0 18px 50px oklch(0 0 0 / 0.5); animation: pop 0.5s var(--ease, ease-out); }
-  .rank { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.6rem; width: 100%; text-align: left; }
-  .rank li { display: grid; grid-template-columns: 2rem 1fr auto; gap: 0.8rem; align-items: baseline; font-size: 1.2rem; animation: rise 0.45s backwards var(--ease, ease-out); }
-  .rank b { font-size: 1.6rem; opacity: 0.6; }
-  .rank span { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .rank em { font-style: normal; opacity: 0.7; }
-  .bars-h { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.7rem; width: 100%; }
-  .bars-h li { display: grid; grid-template-columns: 7.5rem 1fr 3rem; gap: 0.8rem; align-items: center; text-align: left; animation: rise 0.45s backwards var(--ease, ease-out); }
-  .bars-h div { height: 0.7rem; border-radius: 99px; background: oklch(1 0 0 / 0.15); overflow: hidden; }
-  .bars-h i { display: block; height: 100%; background: #fff; border-radius: 99px; transform-origin: left; animation: grow 0.8s var(--ease, ease-out); }
-  .bars-h em { font-style: normal; opacity: 0.7; text-align: right; }
-  .chart { display: flex; align-items: end; gap: 6px; height: 9rem; width: 100%; }
-  .col { flex: 1; display: grid; grid-template-rows: 1fr auto; gap: 4px; height: 100%; justify-items: center; }
-  .col i { align-self: end; width: 100%; background: oklch(1 0 0 / 0.35); border-radius: 4px 4px 0 0; transform-origin: bottom; animation: growy 0.7s var(--ease, ease-out); }
-  .col.peak i { background: #fff; }
-  .col span { font-size: 0.75rem; opacity: 0.7; }
-  .story .acts { justify-content: center; }
+  .x { position: absolute; top: 24px; right: 18px; z-index: 3; width: 40px; height: 40px; display: grid; place-items: center; background: var(--paper); color: var(--ink); border: 3px solid var(--ink); cursor: pointer; }
+  .folio { position: absolute; bottom: 14px; right: 22px; font-family: var(--display); letter-spacing: 0.1em; color: oklch(1 0 0 / 0.55); z-index: 3; }
+
+  .sheet { container-type: size; position: relative; height: min(90vh, 62rem); aspect-ratio: 4 / 5; max-width: 94vw; background: var(--paper); color: var(--ink); border: 0.9cqmin solid var(--ink); box-shadow: 0 0 0 0.5vmin var(--paper), 1.6vmin 1.6vmin 0 var(--spot); padding: 4cqw; display: grid; gap: 3cqw; align-content: stretch; animation: page 0.4s var(--ease, ease-out); cursor: default; }
+  .sheet.t1 { --spot: oklch(0.84 0.15 calc(var(--hue, 195) + 150)); --spot2: oklch(0.82 0.15 var(--hue, 195)); }
+  .sheet.t2 { --spot: oklch(0.84 0.15 calc(var(--hue, 195) + 60)); --spot2: oklch(0.8 0.16 calc(var(--hue, 195) + 210)); }
+  .sheet { grid-template-rows: 1fr auto; }
+  .sheet > :first-child:last-child { grid-row: 1 / -1; }
+
+  .pn { position: relative; border: 0.8cqw solid var(--ink); background: var(--paper); overflow: hidden; animation: slam 0.5s var(--ease, ease-out) backwards; animation-delay: var(--d, 0ms); min-height: 0; }
+  .pn.full { grid-row: 1; }
+  .pn.tone { background: var(--spot); }
+  .dots { position: absolute; inset: 0; background: radial-gradient(circle, var(--ink) 1.3px, transparent 1.9px) 0 0 / 9px 9px; -webkit-mask-image: linear-gradient(115deg, #000, transparent 62%); mask-image: linear-gradient(115deg, #000, transparent 62%); opacity: 0.55; }
+  .burst .rays { opacity: 1; }
+  .plate { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; gap: 1cqw; z-index: 1; }
+  .plate::before { content: ''; position: absolute; inset: 12% 8%; background: var(--paper); border: 0.8cqw solid var(--ink); border-radius: 50%; transform: rotate(-3deg); z-index: -1; }
+  .plate small { font-family: var(--display); font-size: 4.2cqw; letter-spacing: 0.14em; text-transform: uppercase; }
+  .yr-big { display: block; font-family: var(--display); font-weight: 400; font-size: 24cqw; line-height: 0.9; color: var(--spot); -webkit-text-stroke: 1.3cqw var(--ink); paint-order: stroke fill; text-shadow: 1.2cqw 1.2cqw 0 var(--ink); }
+  .in { display: block; font-family: var(--display); font-weight: 400; font-size: 6.4cqw; text-transform: uppercase; letter-spacing: 0.04em; }
+  .plate h2 { margin: 0; }
+  .num { font-family: var(--display); font-size: 26cqw; line-height: 0.9; color: var(--spot); -webkit-text-stroke: 1.4cqw var(--ink); paint-order: stroke fill; text-shadow: 1.3cqw 1.3cqw 0 var(--ink); }
+  .num.mid { font-size: 13cqw; }
+  .cap-line { font-family: var(--display); font-size: 6.6cqw; text-transform: uppercase; letter-spacing: 0.05em; }
+  .seal { position: absolute; right: 4cqw; bottom: 4cqw; width: 11cqw; border: 0.7cqw solid var(--ink); z-index: 2; border-radius: 1.6cqw; }
+  .pn .sfx { position: absolute; right: 3cqw; top: 3cqw; font-family: var(--display); font-size: 10cqw; color: var(--spot2); -webkit-text-stroke: 0.9cqw var(--ink); paint-order: stroke fill; transform: rotate(10deg); z-index: 2; animation: thud 0.45s 0.35s var(--ease, ease-out) backwards; }
+  .pn .sfx.small { font-size: 7cqw; top: 1.5cqw; }
+  .cap-box { justify-self: start; align-self: end; background: var(--paper); border: 0.7cqw solid var(--ink); padding: 1.6cqw 3cqw; font-family: var(--display); font-size: 5cqw; letter-spacing: 0.03em; animation: slam 0.45s var(--ease, ease-out) backwards; animation-delay: var(--d, 0ms); }
+  .cap-box.top { align-self: start; background: var(--spot); }
+  .sheet:has(.cap-box.top) { grid-template-rows: auto 1fr; }
+  .sheet:has(.cap-box.top):has(.pn.wide) { grid-template-rows: auto minmax(0, 1fr) auto; }
+  .giant { margin: 0; position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: 0 4cqw; font-family: var(--display); font-weight: 400; font-size: 11.5cqw; line-height: 0.95; text-transform: uppercase; color: var(--paper); -webkit-text-stroke: 1.1cqw var(--ink); paint-order: stroke fill; text-shadow: 1cqw 1cqw 0 var(--ink); overflow-wrap: anywhere; z-index: 1; }
+  .end .giant { font-size: 13cqw; color: var(--spot); }
+
+  /* top show */
+  .sheet:has(.poster) { grid-template-rows: minmax(0, 1fr) auto; grid-template-columns: 1fr; }
+  .tall { display: grid; place-items: center; }
+  .poster { position: relative; z-index: 1; height: 82%; aspect-ratio: 2 / 3; object-fit: cover; border: 0.9cqw solid var(--ink); box-shadow: 1.4cqw 1.4cqw 0 var(--ink); transform: rotate(-3deg); }
+  .tag { position: absolute; left: 3cqw; top: 3cqw; z-index: 2; font-family: var(--display); font-size: 7cqw; background: var(--paper); border: 0.7cqw solid var(--ink); padding: 0.4cqw 2.4cqw; transform: rotate(-4deg); }
+  .bubble-panel { display: grid; gap: 2cqw; padding: 3cqw; align-content: start; }
+  .bubble { position: relative; background: #fff; border: 0.7cqw solid var(--ink); border-radius: 4cqw; padding: 2.6cqw 3.6cqw; font-size: 5.6cqw; line-height: 1.15; }
+  .bubble::after { content: ''; position: absolute; left: 12%; top: 100%; width: 4cqw; height: 4cqw; background: #fff; border-right: 0.7cqw solid var(--ink); border-bottom: 0.7cqw solid var(--ink); transform: translateY(-2cqw) rotate(45deg) skew(10deg, 10deg); }
+  .meta { font-size: 3.6cqw; margin-top: 1cqw; font-weight: 600; }
+
+  /* top five */
+  .strips { list-style: none; margin: 0; padding: 0; display: grid; gap: 2.4cqw; align-content: stretch; grid-auto-rows: 1fr; min-height: 0; }
+  .strips li { display: grid; grid-template-columns: 11cqw 1fr auto; align-items: center; gap: 3cqw; border: 0.7cqw solid var(--ink); background: var(--paper); padding: 0 3cqw 0 0; transform: skewX(-5deg); animation: slam 0.45s var(--ease, ease-out) backwards; animation-delay: var(--d); min-height: 0; }
+  .strips b { align-self: stretch; display: grid; place-items: center; background: var(--ink); color: var(--paper); font-family: var(--display); font-weight: 400; font-size: 7cqw; }
+  .strips li.first b { background: var(--spot); color: var(--ink); }
+  .strips span { font-weight: 800; font-size: 4.4cqw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .strips em { font-style: normal; font-family: var(--display); font-size: 5cqw; }
+  .sheet:has(.strips) { grid-template-rows: auto 1fr; }
+
+  /* meters */
+  .meters { list-style: none; margin: 0; padding: 0; display: grid; gap: 2cqw; }
+  .meters li { display: grid; grid-template-columns: 28cqw 1fr 10cqw; gap: 2.4cqw; align-items: center; font-size: 4cqw; font-weight: 800; animation: slam 0.45s var(--ease, ease-out) backwards; animation-delay: var(--d); }
+  .meters div { height: 5cqw; border: 0.6cqw solid var(--ink); background: var(--paper); }
+  .meters i { display: block; height: 100%; background: var(--ink); background-image: radial-gradient(circle, var(--paper) 0.5cqw, transparent 0.8cqw); background-size: 2cqw 2cqw; transform-origin: left; animation: grow 0.7s 0.4s var(--ease, ease-out) backwards; }
+  .meters em { font-style: normal; font-family: var(--display); text-align: right; font-size: 4.4cqw; }
+
+  /* months */
+  .chart { display: flex; align-items: end; gap: 1.4cqw; padding: 3cqw; }
+  .col { flex: 1; display: grid; grid-template-rows: 1fr auto; height: 100%; justify-items: center; gap: 1cqw; }
+  .col i { align-self: end; width: 100%; background: var(--paper); border: 0.6cqw solid var(--ink); background-image: repeating-linear-gradient(135deg, var(--ink) 0 0.45cqw, transparent 0.45cqw 1.4cqw); transform-origin: bottom; animation: growy 0.6s 0.45s var(--ease, ease-out) backwards; }
+  .col.peak i { background: var(--spot); }
+  .col span { font-family: var(--display); font-size: 3.4cqw; }
+  .sheet:has(.chart):has(.pn.wide):has(.cap-box.top) { grid-template-rows: auto auto minmax(0, 1fr); }
+  .pn.short { min-height: 26cqw; }
+
+  /* character profile */
+  .stats { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(20cqw, 1fr)); gap: 2cqw; animation: slam 0.45s var(--ease, ease-out) backwards; animation-delay: var(--d); }
+  .stats li { border: 0.7cqw solid var(--ink); padding: 1.4cqw 2.2cqw; display: grid; background: var(--paper); }
+  .stats span { font-size: 2.8cqw; text-transform: uppercase; letter-spacing: 0.1em; font-weight: 800; }
+  .stats b { font-family: var(--display); font-weight: 400; font-size: 6cqw; }
+  .sheet:has(.stats) { grid-template-rows: auto minmax(0, 1.1fr) minmax(0, 1fr) auto; }
+
+  .sheet .acts { justify-content: center; align-self: end; animation: slam 0.45s var(--ease, ease-out) backwards; animation-delay: var(--d); }
+  .sheet .btn { background: var(--paper); color: var(--ink); border: 0.7cqw solid var(--ink); border-radius: 0; font-weight: 800; text-transform: uppercase; box-shadow: 0.9cqw 0.9cqw 0 var(--ink); font-size: 3.4cqw; padding: 1.4cqw 3cqw; height: auto; }
+  .sheet .btn.go { background: var(--spot); }
+
   @keyframes fill { to { width: 100%; } }
   @keyframes grow { from { transform: scaleX(0); } }
   @keyframes growy { from { transform: scaleY(0); } }
-  @keyframes pop { from { transform: scale(0.85) rotate(-3deg); opacity: 0; } }
+  @keyframes page { from { opacity: 0; transform: translateX(4vw) rotate(1deg); } }
+  @keyframes slam { 0% { opacity: 0; transform: scale(1.18); } 60% { opacity: 1; transform: scale(0.98); } 100% { transform: scale(1); } }
+  @keyframes thud { 0% { opacity: 0; transform: rotate(10deg) scale(2.2); } 100% { opacity: 1; transform: rotate(10deg) scale(1); } }
   @media (prefers-reduced-motion: reduce) { .story *, .story { animation: none !important; } .bars i.run { width: 100%; } }
 </style>
