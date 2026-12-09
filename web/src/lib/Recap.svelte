@@ -27,11 +27,24 @@
     } catch (e) { failed = errText(e) }
     loading = false
   }
-  onMount(load)
+  // years whose recap has been watched to the end. Past ones drop off the list on the next visit (not mid-watch).
+  let seen: number[] = []
+  let gone = $state<number[]>([])
+  async function loadSeen() {
+    try { seen = JSON.parse((await api.settingGet('recap_seen')) || '[]').filter((y: unknown) => typeof y === 'number') } catch { seen = [] }
+    gone = [...seen]
+  }
+  function markSeen(y: number) {
+    if (seen.includes(y)) return
+    seen = [...seen, y]
+    api.settingSet('recap_seen', JSON.stringify(seen)).catch(() => {})
+  }
+  onMount(() => { loadSeen(); load() })
 
   const years = $derived.by(() => {
-    const ys = yearsWith(entries, activity.items)
     const now = new Date().getFullYear()
+    // this year always stays; an earlier year stays until its recap has been watched through
+    const ys = yearsWith(entries, activity.items).filter((y) => y >= now || !gone.includes(y))
     return ys.includes(now) ? ys : [now, ...ys]
   })
   $effect(() => { if (!years.includes(year)) year = years[0] })
@@ -65,6 +78,8 @@
     if (slide < slides.length - 1) timer = window.setTimeout(next, SLIDE_MS)
     return () => clearTimeout(timer)
   })
+  // reaching the last slide counts as having watched it
+  $effect(() => { if (playing && unlocked && slides.length && slide === slides.length - 1) markSeen(year) })
   function start() { slide = 0; playing = true; queueMicrotask(() => box?.focus()) }
   function next() { if (slide < slides.length - 1) slide++ }
   function prev() { if (slide > 0) slide-- }
