@@ -7,6 +7,7 @@
   import { cards } from './behavior.svelte'
   import { info, watchCard, statusBadge } from './cardinfo.svelte'
   import { entryFor, addToList } from './session.svelte'
+  import { openEditList } from './editlist.svelte'
   import { toast } from './toast.svelte'
   import { rememberPoster } from './flip'
   import { errText } from './util'
@@ -63,6 +64,7 @@
     const word = mkind === 'manga' ? 'reading' : 'watching'
     return [
       'sep',
+      { label: 'Edit list', run: () => openEditList(m, total) },
       { label: had ? `On your list (${had.status.toLowerCase()})` : mkind === 'manga' ? 'Add to plan to read' : 'Add to plan to watch', run: put('PLANNING'), disabled: !!had },
       ...(had ? [] : [{ label: `Start ${word} (add to Current)`, run: put('CURRENT') }]),
       { label: 'Copy AniList link', run: () => navigator.clipboard.writeText(`https://anilist.co/${mkind}/${mid}`) },

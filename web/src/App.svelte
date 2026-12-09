@@ -10,6 +10,7 @@
   import Discover from './lib/Discover.svelte'
   import Chart from './lib/Chart.svelte'
   import RateDialog from './lib/RateDialog.svelte'
+  import EditListDialog from './lib/EditListDialog.svelte'
   import ContextMenu from './lib/ContextMenu.svelte'
   import HoverTip from './lib/HoverTip.svelte'
   import Films from './lib/Films.svelte'
@@ -184,6 +185,7 @@
   {#if reader.open}<Reader onclose={closeReader} />{/if}
   {#if player.open}<Player onclose={closePlayer} />{/if}
   <RateDialog />
+  <EditListDialog />
   <ContextMenu />
   <HoverTip />
   <Welcome />

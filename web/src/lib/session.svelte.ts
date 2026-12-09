@@ -85,6 +85,15 @@ export async function addToList(m: api.Media, status: 'PLANNING' | 'CURRENT') {
   return true
 }
 
+/** Sets status and progress together (the "Edit list" dialog) on AniList and in the cached lists. */
+export async function saveEntry(m: api.Media, status: string, progress: number, total: number | null) {
+  await api.syncProgress(m.id, progress, status)
+  const e = entryFor(m.id, m.kind)
+  const updated = Math.floor(Date.now() / 1000)
+  if (e) { e.status = status; e.progress = progress; e.updated = updated }
+  else session.lists.push({ media: m, status, progress, total, updated })
+}
+
 /** Save your score (0 to 100, 0 clears it) on AniList and in the cached lists. */
 export async function rate(m: api.Media, score: number) {
   await api.rateMedia(m.id, score)

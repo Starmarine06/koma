@@ -19,6 +19,7 @@
   import { openMedia, openPerson } from './nav.svelte'
   import { peekPoster, takePoster, flyPoster } from './flip'
   import { showMenu } from './ctxmenu.svelte'
+  import { openEditList } from './editlist.svelte'
 
   let { id, kind }: { id: number; kind: api.Kind } = $props()
 
@@ -67,6 +68,8 @@
   const creditMenu = (e: MouseEvent, k: api.PersonKind, i: number, name: string) =>
     showMenu(e, [{ label: 'Open', run: () => openPerson(k, i, name) }, 'sep', { label: 'Copy name', run: () => copy(name, 'name') }, { label: 'Copy AniList link', run: () => copy(aniLink(k, i), 'link') }])
   const titleMenu = (e: MouseEvent) => d && showMenu(e, [
+    { label: 'Edit list', run: () => openEditList(d!, total) },
+    'sep',
     { label: 'Copy title', run: () => copy(d!.title, 'title') },
     ...(native && native !== d.title ? [{ label: 'Copy native title', run: () => copy(native!, 'native title') }] : []),
     { label: 'Copy AniList link', run: () => copy(aniLink(kind, d!.id), 'link') },

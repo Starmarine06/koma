@@ -6,6 +6,7 @@
   import { showTip, hideTip, type Tip } from './tipstate.svelte'
   import { cards } from './behavior.svelte'
   import { entryFor, addToList } from './session.svelte'
+  import { openEditList } from './editlist.svelte'
   import { toast } from './toast.svelte'
   import { errText } from './util'
   let { card, watching = false, ontoggle, onopen }: { card: api.Card; watching?: boolean; ontoggle: () => void; onopen: () => void } = $props()
@@ -41,6 +42,7 @@
     const put = (s: 'PLANNING' | 'CURRENT') => () => addToList(m, s).catch((e) => toast(errText(e), 'error'))
     return [
       'sep',
+      { label: 'Edit list', run: () => openEditList(m, total) },
       { label: had ? `On your list (${had.status.toLowerCase()})` : 'Add to plan to watch', run: put('PLANNING'), disabled: !!had },
       ...(had ? [] : [{ label: 'Start watching (add to Current)', run: put('CURRENT') }]),
       { label: 'Copy AniList link', run: () => navigator.clipboard.writeText(`https://anilist.co/${m.kind}/${m.id}`) },
