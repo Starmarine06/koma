@@ -453,6 +453,12 @@
       <label class="row"><span>Never load openings and endings</span><input type="checkbox" checked={skipLoad} onchange={(e) => { skipLoad = e.currentTarget.checked; put('skip_load', skipLoad ? '1' : '0') }} /></label>
       <p class="dim small">Streamed episodes start after the opening and jump over the ending, so those parts are never downloaded. Only uses times that are actually known (from the source or AniSkip), never guesses. An ending that runs to the end of the episode goes straight to the next one.</p>
       <label class="row"><span>Play the next episode when one finishes</span><input type="checkbox" checked={autoNext} onchange={(e) => { autoNext = e.currentTarget.checked; put('autoplay_next', autoNext ? '1' : '0') }} /></label>
+      <label class="row"><span>When to ask for a score</span>
+        <select class="field" value={String(playerPrefs.askScoreAt)} onchange={(e) => { playerPrefs.askScoreAt = Number(e.currentTarget.value) as 85 | 90 | 95 | 100; savePlayerPrefs() }}>
+          <option value="85">85% into the last episode</option><option value="90">90% into the last episode</option>
+          <option value="95">95% into the last episode</option><option value="100">When the last episode ends</option>
+        </select>
+      </label>
       <h3>Cards</h3>
       <label class="row"><span>Clicking a poster</span>
         <select class="field" value={behavior.cardClick} onchange={(e) => setCardClick(e.currentTarget.value as 'open' | 'play')}>

@@ -19,6 +19,7 @@ export interface PlayerPrefs {
   wheel: 'volume' | 'seek' | 'none'
   timeMode: 'both' | 'elapsed' | 'remaining'
   autoFullscreen: boolean
+  askScoreAt: 85 | 90 | 95 | 100 // percent of the last episode; 100 is when it ends
   brightness: number; contrast: number; saturation: number // percent
 }
 
@@ -26,7 +27,7 @@ const KEY = 'koma.player'
 export const playerDefaults: PlayerPrefs = {
   volume: 1, muted: false, speed: 1, fit: 'contain', subSize: 100, subBg: 'shadow', subLift: 6, subDefault: true, subLang: 'en',
   subFont: 'sans', subColor: '#ffffff', subWeight: 600, subBoxOpacity: 72, skipSeconds: 10, arrowSeconds: 5, hideDelay: 2.8,
-  dblClick: 'fullscreen', wheel: 'volume', timeMode: 'both', autoFullscreen: false, brightness: 100, contrast: 100, saturation: 100,
+  dblClick: 'fullscreen', wheel: 'volume', timeMode: 'both', autoFullscreen: false, askScoreAt: 85, brightness: 100, contrast: 100, saturation: 100,
 }
 
 export function sanitizePlayer(r: Record<string, any>): PlayerPrefs {
@@ -54,6 +55,7 @@ export function sanitizePlayer(r: Record<string, any>): PlayerPrefs {
     wheel: pick(r.wheel, ['volume', 'seek', 'none'] as const, d.wheel),
     timeMode: pick(r.timeMode, ['both', 'elapsed', 'remaining'] as const, d.timeMode),
     autoFullscreen: !!r.autoFullscreen,
+    askScoreAt: pick(r.askScoreAt, [85, 90, 95, 100] as const, d.askScoreAt),
     brightness: n(r.brightness, 50, 150, 100), contrast: n(r.contrast, 50, 150, 100), saturation: n(r.saturation, 0, 200, 100),
   }
 }

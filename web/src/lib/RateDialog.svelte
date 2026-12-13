@@ -11,8 +11,10 @@
   const format = $derived(asFormat(session.user?.score_format))
   let saving = $state(false)
   let box: HTMLElement | undefined = $state()
-  const m = $derived(rating.media)
+  const m = $derived(rating.wait ? null : rating.media)
   $effect(() => { if (m) { score = 0; box?.focus() } })
+  // a fullscreen player covers everything else on the page; the browser's top layer is above it
+  const onTop = (node: HTMLElement) => node.showPopover()
 
   async function save() {
     if (!m || !score) return
@@ -34,7 +36,7 @@
 </script>
 
 {#if m}
-  <div class="veil" role="presentation" onmousedown={(e) => e.target === e.currentTarget && closeRating()}>
+  <div class="veil" popover="manual" use:onTop role="presentation" onmousedown={(e) => e.target === e.currentTarget && closeRating()}>
     <div class="card panel" role="dialog" aria-modal="true" aria-label="Rate {m.title}" tabindex="-1" bind:this={box} onkeydown={key}>
       <small class="dim legend">Finished</small>
       <h2>{m.title}</h2>
@@ -50,7 +52,7 @@
 {/if}
 
 <style>
-  .veil { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: oklch(0 0 0 / 0.55); backdrop-filter: blur(3px); animation: fade 0.15s; }
+  .veil { position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; color: inherit; display: grid; place-items: center; background: oklch(0 0 0 / 0.55); backdrop-filter: blur(3px); animation: fade 0.15s; }
   .card { width: min(26rem, 92vw); padding: var(--s5); display: grid; gap: var(--s3); text-align: center; justify-items: center; outline: none; animation: rise 0.2s var(--ease); }
   h2 { margin: 0; font-size: 1.25rem; line-height: 1.25; }
   p { margin: 0; }

@@ -6,6 +6,7 @@
   import { logPlayed } from './activity.svelte'
   import { prepareEpisode, rememberStream, forgetStreams, markWatched, playExternal, type PVideo, type Ctx } from './playback.svelte'
   import { stream, streamKind, absolutize } from './stream'
+  import { rating } from './rating.svelte'
   import { media, isMedia } from './media'
   import { activeAt, cleanCueText, labelMatches, parseCues, sniffFormat, type Cue } from './subs'
   import { clock, errText } from './util'
@@ -112,6 +113,8 @@
     time = 0; duration = 0; bufferedTo = 0; playing = false; buffering = true
     tracks = []; subId = 'off'; subHtml = []; cues = []; levels = []; audio = []; level = -1; subDelay = 0
     watchedMarked = false
+    // hold the score question until the point in the episode chosen in Settings
+    if (!rating.media) rating.wait = true
     swarm = ''
     try {
       const prep = await (takeWarm(ctx, i) ?? prepareEpisode(ctx, i, player.local)).catch(() => prepareEpisode(ctx, i, player.local))
@@ -368,6 +371,13 @@
       markWatched(ctx, number)
     }
   })
+
+  $effect(() => {
+    // the last couple of seconds count as the end: time updates don't always land exactly on it
+    const due = duration > 0 && time >= Math.min(duration - 2, (duration * playerPrefs.askScoreAt) / 100)
+    if (ended || pipOpen || due) rating.wait = false
+  })
+  $effect(() => () => { rating.wait = false }) // closing the player asks straight away
 
   // ================= subtitles =================
 
