@@ -1,0 +1,44 @@
+{
+  "bundle": {
+    "targets": ["rpm", "deb", "appimage"],
+    "category": "Video",
+    "longDescription": "Track, watch and read: AniList sync, a built-in player, a manga reader and offline downloads.",
+    "linux": {
+      "rpm": {
+        "depends": [
+          "libwebkit2gtk-4.1.so.0()(64bit)",
+          "libgtk-3.so.0()(64bit)",
+          "(gstreamer1-plugins-base or gstreamer-plugins-base)",
+          "(gstreamer1-plugins-good or gstreamer-plugins-good)",
+          "(gstreamer1-plugins-bad-free or gstreamer-plugins-bad)",
+          "(gstreamer1-plugin-libav or gstreamer-plugins-libav)",
+          "python3",
+          "tar",
+          "xdg-utils"
+        ],
+        "recommends": [
+          "(gstreamer1-plugin-openh264 or gstreamer-plugin-openh264)",
+          "/usr/bin/ffmpeg",
+          "mpv"
+        ]
+      },
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "gstreamer1.0-plugins-base",
+          "gstreamer1.0-plugins-good",
+          "gstreamer1.0-plugins-bad",
+          "gstreamer1.0-libav",
+          "python3",
+          "tar",
+          "xdg-utils"
+        ],
+        "recommends": ["ffmpeg", "mpv"]
+      },
+      "appimage": {
+        "bundleMediaFramework": true
+      }
+    }
+  }
+}

@@ -35,11 +35,21 @@ fn mime(name: &str) -> &'static str {
     }
 }
 
+/// On Linux /tmp is often held in memory and shared between users, so videos go to the user's cache folder.
+fn torrent_dir() -> std::path::PathBuf {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .filter(|_| cfg!(target_os = "linux"));
+    cache.unwrap_or_else(std::env::temp_dir).join("koma-torrents")
+}
+
 impl Torrents {
     async fn session(&self) -> Result<&Arc<Session>, String> {
         self.session
             .get_or_try_init(|| async {
-                let dir = std::env::temp_dir().join("koma-torrents");
+                let dir = torrent_dir();
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 Session::new(dir).await.map_err(|e| e.to_string())

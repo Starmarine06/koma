@@ -13,6 +13,16 @@ mod transcode;
 mod cinema;
 mod downloads;
 mod media;
+#[cfg(target_os = "linux")]
+mod loopback;
+#[cfg(not(target_os = "linux"))]
+mod loopback {
+    /// Only Linux needs a local media server; elsewhere the custom protocols do the job.
+    #[tauri::command]
+    pub fn media_base() -> Option<String> {
+        None
+    }
+}
 mod player;
 mod release;
 mod sources;
@@ -497,6 +507,14 @@ fn percent_encode(s: &str) -> String {
     o
 }
 
+/// Whether the desktop has an app registered for a link scheme such as `whatsapp:`.
+#[cfg(target_os = "linux")]
+fn scheme_installed(scheme: &str) -> bool {
+    let mut c = std::process::Command::new("xdg-mime");
+    c.args(["query", "default", &format!("x-scheme-handler/{scheme}")]);
+    koma_engine::host_env(&mut c);
+    c.output().is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+}
 /// Whether Windows has an app registered for a link scheme such as `whatsapp:`.
 #[cfg(windows)]
 fn scheme_installed(scheme: &str) -> bool {
@@ -508,7 +526,7 @@ fn scheme_installed(scheme: &str) -> bool {
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn scheme_installed(_: &str) -> bool {
     false
 }
@@ -565,8 +583,15 @@ fn downloads_dir(app: tauri::AppHandle, db: Db<'_>) -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// Write panics to crash.log in the app data folder so a bug report has something to attach.
 fn install_crash_log() {
-    let dir =
-        std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("app.koma.desktop"));
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
+    };
+    let dir = base.map(|a| a.join("app.koma.desktop"));
     std::panic::set_hook(Box::new(move |info| {
         eprintln!("{info}");
         if let Some(d) = &dir {
@@ -587,6 +612,12 @@ fn install_crash_log() {
 
 pub fn run() {
     install_crash_log();
+    // WebKitGTK's DMA-BUF renderer draws a blank window with NVIDIA's own driver
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/proc/driver/nvidia/version").exists() && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // SAFETY: nothing else is running yet, so no other thread can be reading the environment
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
     let http = reqwest::Client::builder()
     .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36")
     .timeout(Duration::from_secs(30))
@@ -602,6 +633,8 @@ pub fn run() {
     }))
     .build()
     .expect("stream client");
+    #[cfg(target_os = "linux")]
+    let (img_http, proxy_http) = (http.clone(), stream_http.clone());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         // size, position and maximised state come back next launch (not for the mini player, which always opens in its corner)
@@ -664,6 +697,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
+            loopback::media_base,
             pip_open,
             reco,
             reco_feed,
@@ -762,7 +796,12 @@ pub fn run() {
             cinema::film_export_save,
             cinema::film_import,
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            #[cfg(target_os = "linux")]
+            {
+                let base = loopback::start(app.handle().clone(), img_http, proxy_http)?;
+                app.manage(loopback::MediaBase(Some(base)));
+            }
             // the taskbar and Alt+Tab use the window's own icon, so set it rather than rely on the exe's resource
             if let (Some(w), Some(i)) = (app.get_webview_window("main"), app.default_window_icon().cloned()) {
                 let _ = w.set_icon(i);

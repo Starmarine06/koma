@@ -235,7 +235,7 @@
           <h3>Look and feel</h3>
           <div class="row"><span>Font</span>
             <div class="seg">
-              {#each [['system', 'Windows'], ['humanist', 'Friendly'], ['serif', 'Classic'], ['mono', 'Code']] as [v, l]}
+              {#each [['system', 'System'], ['humanist', 'Friendly'], ['serif', 'Classic'], ['mono', 'Code']] as [v, l]}
                 <button class:on={prefs.fontFamily === v} onclick={() => set('fontFamily', v as Prefs['fontFamily'])}>{l}</button>
               {/each}
             </div>
@@ -419,7 +419,7 @@
         <div class="grow"><strong>mpv</strong><small class={data.mpv ? 'ok' : 'dim'}>{data.mpv ? 'Found. Optional: used when you pick it, or from the player when a stream won’t play.' : 'Not found. Optional. Install mpv, or set its path below.'}</small></div>
       </div>
       <div class="add">
-        <input class="field grow" placeholder="Path to mpv.exe (optional)" bind:value={mpvPath} />
+        <input class="field grow" placeholder="Path to mpv (optional)" bind:value={mpvPath} />
         <button class="btn" onclick={saveMpv}>Save</button>
       </div>
       <h3>Subtitles</h3>

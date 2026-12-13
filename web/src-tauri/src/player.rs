@@ -43,6 +43,35 @@ pub struct PlayerEvent {
     pub finished: bool,
 }
 
+const MPV: &str = if cfg!(windows) { "mpv.exe" } else { "mpv" };
+
+/// A pipe name on Windows, a socket in the user's private runtime folder elsewhere.
+fn ipc_path(n: u32) -> String {
+    let name = format!("koma-mpv-{}-{n}", std::process::id());
+    if cfg!(windows) {
+        return format!(r"\\.\pipe\{name}");
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    dir.join(name).to_string_lossy().into_owned()
+}
+
+fn kill(pid: u32) {
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("taskkill");
+        c.args(["/F", "/PID", &pid.to_string()]).creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut c = {
+        let mut c = std::process::Command::new("kill");
+        c.arg(pid.to_string());
+        c
+    };
+    let _ = c.stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
 pub fn resume_key(key: &str) -> String {
     format!("resume:{}", koma_store::cache_name(key))
 }
@@ -57,7 +86,7 @@ pub fn find_mpv(db: &Store) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        for rel in ["mpv.exe", "mpv/mpv.exe", "resources/mpv.exe"] {
+        for rel in [MPV, &format!("mpv/{MPV}"), &format!("resources/{MPV}")] {
             let c = dir.join(rel);
             if c.is_file() {
                 return Some(c);
@@ -66,7 +95,7 @@ pub fn find_mpv(db: &Store) -> Option<PathBuf> {
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .map(|d| d.join("mpv.exe"))
+        .map(|d| d.join(MPV))
         .find(|c| c.is_file())
 }
 
@@ -146,7 +175,7 @@ pub async fn play(
     req: PlayRequest,
 ) -> Result<(), String> {
     let mpv = find_mpv(&db)
-        .ok_or("mpv wasn't found. Install mpv (scoop install mpv) or set its path in Settings.")?;
+        .ok_or("mpv wasn't found. Install mpv or set its path in Settings.")?;
     let url = req.video.url.clone();
     if !(url.starts_with("http://")
         || url.starts_with("https://")
@@ -155,18 +184,14 @@ pub async fn play(
         return Err("that stream address isn't playable".into());
     }
     if let Some(pid) = pl.child.lock().unwrap().take() {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        kill(pid);
     }
     let n = {
         let mut s = pl.seq.lock().unwrap();
         *s += 1;
         *s
     };
-    let pipe = format!(r"\\.\pipe\koma-mpv-{}-{n}", std::process::id());
+    let pipe = ipc_path(n);
     let saved: f64 = db
         .get(&resume_key(&req.key))
         .ok()
@@ -174,7 +199,9 @@ pub async fn play(
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.0);
     let args = mpv_args(&req, &pipe, saved);
-    let child: Child = Command::new(&mpv)
+    let mut command = Command::new(&mpv);
+    koma_engine::host_env(command.as_std_mut());
+    let child: Child = command
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -200,7 +227,17 @@ async fn connect(pipe: &str) -> Option<tokio::net::windows::named_pipe::NamedPip
     None
 }
 
-#[cfg(windows)]
+#[cfg(unix)]
+async fn connect(path: &str) -> Option<tokio::net::UnixStream> {
+    for _ in 0..50 {
+        if let Ok(c) = tokio::net::UnixStream::connect(path).await {
+            return Some(c);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    None
+}
+
 async fn watch(app: AppHandle, mut child: Child, pipe: String, req: PlayRequest) {
     let mut position = 0.0f64;
     let mut duration = 0.0f64;
@@ -258,6 +295,9 @@ async fn watch(app: AppHandle, mut child: Child, pipe: String, req: PlayRequest)
         }
     }
     let _ = child.wait().await;
+    if cfg!(unix) {
+        let _ = std::fs::remove_file(&pipe);
+    }
     let finished = is_finished(position, duration);
     if let Some(db) = app.try_state::<Store>() {
         if finished {
@@ -282,9 +322,6 @@ async fn watch(app: AppHandle, mut child: Child, pipe: String, req: PlayRequest)
         },
     );
 }
-
-#[cfg(not(windows))]
-async fn watch(_: AppHandle, _: Child, _: String, _: PlayRequest) {}
 
 #[cfg(test)]
 mod tests {

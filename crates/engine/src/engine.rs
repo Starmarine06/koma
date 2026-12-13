@@ -24,9 +24,18 @@ const ANIME_HOST: &[u8] = include_bytes!("../engine/koma-anime.jar");
 
 pub const JAR_URL: &str = "https://github.com/Suwayomi/Suwayomi-Server/releases/download/v2.4.2373/Suwayomi-Server-v2.4.2373.jar";
 pub const JAR_SHA256: &str = "dd05d523cc785b7acf90c9feac0bc84c53d5fb3af5ab2a33653646e2076e5217";
+#[cfg(windows)]
 const PY_URL: &str = "https://www.python.org/ftp/python/3.13.5/python-3.13.5-embed-amd64.zip";
-const JRE_API: &str = "https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture=x64&image_type=jre&os=windows&vendor=eclipse";
+const JRE_API: &str = if cfg!(windows) {
+    "https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture=x64&image_type=jre&os=windows&vendor=eclipse"
+} else if cfg!(target_arch = "aarch64") {
+    "https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture=aarch64&image_type=jre&os=linux&vendor=eclipse"
+} else {
+    "https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture=x64&image_type=jre&os=linux&vendor=eclipse"
+};
+const JAVA_BIN: &str = if cfg!(windows) { "java.exe" } else { "java" };
 const MAX_APK: u64 = 120 * 1024 * 1024;
+#[cfg(windows)]
 const NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Default)]
@@ -64,7 +73,10 @@ struct Progress<'a> {
 
 fn cmd(program: &Path) -> Command {
     let mut c = Command::new(program);
-    c.creation_flags(NO_WINDOW).kill_on_drop(true);
+    #[cfg(windows)]
+    c.creation_flags(NO_WINDOW);
+    crate::host_env(c.as_std_mut());
+    c.kill_on_drop(true);
     c
 }
 
@@ -135,7 +147,7 @@ impl Engine {
     }
 
     async fn java(&self) -> Option<(PathBuf, String)> {
-        let own = self.jre().join("bin").join("java.exe");
+        let own = self.jre().join("bin").join(JAVA_BIN);
         for p in [own, PathBuf::from("java")] {
             if let Some(out) = probe(&p, "-version").await {
                 // `openjdk version "21.0.4"`
@@ -155,7 +167,7 @@ impl Engine {
 
     async fn python(&self) -> Option<(PathBuf, String)> {
         let own = self.pyroot().join("python.exe");
-        for p in [own, PathBuf::from("python"), PathBuf::from("py")] {
+        for p in [own, PathBuf::from("python3"), PathBuf::from("python"), PathBuf::from("py")] {
             if let Some(out) = probe(&p, "--version").await
                 && out.trim().starts_with("Python 3")
             {
@@ -218,7 +230,8 @@ impl Engine {
             std::fs::write(&host_jar, ANIME_HOST)
                 .map_err(|e| format!("couldn't write the anime host: {e}"))?;
         }
-        let cp = format!("{};{}", self.jar().display(), host_jar.display());
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let cp = format!("{}{sep}{}", self.jar().display(), host_jar.display());
         let log = std::fs::File::create(self.dir.join("engine.log")).map_err(|e| e.to_string())?;
         let log2 = log.try_clone().map_err(|e| e.to_string())?;
         let p = |k: &str, v: &str| format!("-Dsuwayomi.tachidesk.config.server.{k}={v}");
@@ -283,6 +296,29 @@ impl Engine {
 
     /// Kills engine processes left behind by an earlier run (a force-closed app leaves its Java
     /// child running, which holds the engine's database locked). Matches on this engine's folder.
+    #[cfg(not(windows))]
+    pub async fn reap_stale(&self) -> usize {
+        let dir = self.dir.display().to_string();
+        let mut n = 0;
+        for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+            let Ok(raw) = std::fs::read(e.path().join("cmdline")) else { continue };
+            let line = String::from_utf8_lossy(&raw);
+            let mut args = line.split('\0');
+            let java = args.next().is_some_and(|p| Path::new(p).file_name().is_some_and(|f| f == "java"));
+            // the slash keeps "engine" from matching a sibling such as "engine-old"
+            if java && args.any(|a| a.contains(&format!("{dir}/"))) {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status().await;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        n
+    }
+
+    #[cfg(windows)]
     pub async fn reap_stale(&self) -> usize {
         let dir = self.dir.display().to_string().replace(char::from(39), "''");
         let script = format!(
@@ -440,6 +476,24 @@ impl Engine {
         Ok(())
     }
 
+    /// Java for Linux comes as tar.gz, with symlinks and execute bits that the system tar keeps.
+    async fn untar(archive: &Path, to: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+        let out = cmd(Path::new("tar"))
+            .arg("-xzf")
+            .arg(archive)
+            .arg("-C")
+            .arg(to)
+            .arg("--strip-components=1")
+            .output()
+            .await
+            .map_err(|e| format!("couldn't run tar: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("couldn't unpack Java: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(())
+    }
+
     /// Downloads whatever is missing. Pieces are checked against a pinned or published checksum where one exists.
     pub async fn setup(&self, app: &dyn Emit) -> Result<EngineStatus, String> {
         let st = self.status().await;
@@ -471,18 +525,28 @@ impl Engine {
                 .and_then(Value::as_str)
                 .ok_or("couldn't find a Java download")?;
             let sum = pkg.get("checksum").and_then(Value::as_str);
-            let zip = tmp.join("jre.zip");
+            let zip = tmp.join(if cfg!(windows) { "jre.zip" } else { "jre.tar.gz" });
             self.download(app, "Java", link, &zip, sum).await?;
             let _ = std::fs::remove_dir_all(self.jre());
-            Self::unzip(&zip, &self.jre(), true)?;
+            if cfg!(windows) {
+                Self::unzip(&zip, &self.jre(), true)?;
+            } else {
+                Self::untar(&zip, &self.jre()).await?;
+            }
             let _ = std::fs::remove_file(&zip);
         }
+        #[cfg(windows)]
         if st.python.is_none() {
             let zip = tmp.join("python.zip");
             self.download(app, "Python", PY_URL, &zip, None).await?;
             let _ = std::fs::remove_dir_all(self.pyroot());
             Self::unzip(&zip, &self.pyroot(), false)?;
             let _ = std::fs::remove_file(&zip);
+        }
+        // python.org has no portable Linux build; the package depends on the system's python3 instead
+        #[cfg(not(windows))]
+        if st.python.is_none() {
+            return Err("Python 3 is missing. Install it with your package manager (the package name is python3).".into());
         }
         self.write_tools()?;
         Ok(self.status().await)

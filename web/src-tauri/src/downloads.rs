@@ -91,7 +91,7 @@ pub fn find_ffmpeg(db: &Store) -> Option<PathBuf> {
     {
         dirs.push(d.to_path_buf());
     }
-    dirs.into_iter().map(|d| d.join("ffmpeg.exe")).find(|c| c.is_file())
+    dirs.into_iter().map(|d| d.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })).find(|c| c.is_file())
 }
 
 /// Copies a stream (HLS or DASH) into one file with ffmpeg, reporting progress as a percentage.
@@ -105,6 +105,7 @@ async fn ffmpeg_copy(
 ) -> Result<(), String> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut cmd = tokio::process::Command::new(ff);
+    koma_engine::host_env(cmd.as_std_mut());
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-nostdin", "-progress", "pipe:1", "-nostats"]);
     if !v.headers.is_empty() {
         let h: String = v.headers.iter().map(|(k, val)| format!("{k}: {val}\r\n")).collect();
@@ -183,7 +184,7 @@ async fn hls_to_file(
         text = String::from_utf8_lossy(&get(url.clone()).await.map_err(|e| e.to_string())?).into_owned();
     }
     if text.contains("#EXT-X-KEY:METHOD=AES") {
-        return Err("this stream is encrypted; install ffmpeg (scoop install ffmpeg) to download it".into());
+        return Err("this stream is encrypted; install ffmpeg to download it".into());
     }
     let mut parts: Vec<String> = Vec::new();
     for l in text.lines() {

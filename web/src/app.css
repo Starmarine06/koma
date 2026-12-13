@@ -38,8 +38,8 @@
   --st-dropped: oklch(0.72 0.13 25);
   --st-repeating: oklch(0.77 0.1 300);
 
-  --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --font-legend: "Bahnschrift SemiCondensed", "Bahnschrift", "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, "Noto Sans", Cantarell, sans-serif;
+  --font-legend: "Bahnschrift SemiCondensed", "Bahnschrift", "Segoe UI Variable Display", "Segoe UI", "Roboto Condensed", "Noto Sans", sans-serif;
   color-scheme: dark;
 }
 

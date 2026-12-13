@@ -5,8 +5,8 @@
   import { player, playerPrefs, savePlayerPrefs, playerDefaults, SUB_FONTS } from './playerstate.svelte'
   import { logPlayed } from './activity.svelte'
   import { prepareEpisode, rememberStream, forgetStreams, markWatched, playExternal, type PVideo, type Ctx } from './playback.svelte'
-  import { stream, streamKind } from './stream'
-  import { convertFileSrc } from '@tauri-apps/api/core'
+  import { stream, streamKind, absolutize } from './stream'
+  import { media, isMedia } from './media'
   import { activeAt, cleanCueText, labelMatches, parseCues, sniffFormat, type Cue } from './subs'
   import { clock, errText } from './util'
   import { data } from './data.svelte'
@@ -175,7 +175,8 @@
 
   /** The file on disk behind a klocal address. */
   async function localPath(u: string): Promise<string> {
-    const rel = decodeURIComponent(new URL(u).pathname.replace(/^\//, ''))
+    // the file's path is the last, fully encoded, segment
+    const rel = decodeURIComponent(new URL(u).pathname.split('/').pop() ?? '')
     return `${await api.downloadsDir()}/${rel}`
   }
 
@@ -207,6 +208,7 @@
     buffering = true
     error = ''
     teardownEngines()
+    curSrc = null
     if (v.url.startsWith('magnet:')) {
       swarm = 'Finding peers…'
       const poll = setInterval(async () => {
@@ -230,10 +232,10 @@
       // anything the built-in player can't decode (HEVC, AC3/DTS, ...) is converted on the fly
       swarm = 'Checking the video format…'
       try {
-        const src = v.local && v.url.startsWith('http://klocal.localhost') ? await localPath(v.url) : v.url
+        const src = v.local && isMedia(v.url, 'klocal') ? await localPath(v.url) : v.url
         const rel = src ? await api.transcodeOpen(src, v.local ? [] : v.headers) : null
         if (my !== token) return
-        if (rel) { v = { ...v, url: convertFileSrc('x', 'ktrans').replace(/x$/, rel), local: true }; kind = 'hls'; converted = true }
+        if (rel) { v = { ...v, url: media('x', 'ktrans').replace(/x$/, rel), local: true }; kind = 'hls'; converted = true }
       } catch (e) {
         if (my === token) toast(`Couldn't convert this video: ${errText(e)}`, 'error', 6000)
       }
@@ -284,7 +286,7 @@
         blobUrl = URL.createObjectURL(new Blob([absolutize(text, v.url)], { type: 'application/dash+xml' }))
         mp.updateSettings({ streaming: { buffer: { fastSwitchEnabled: true }, text: { defaultEnabled: false } } })
         mp.addRequestInterceptor((req: any) => {
-          if (!req.url.startsWith('blob:') && !req.url.startsWith('http://kstream.localhost') && !req.url.startsWith('kstream:')) req.url = stream(req.url, headers)
+          if (!req.url.startsWith('blob:') && !isMedia(req.url, 'kstream')) req.url = stream(req.url, headers)
           return Promise.resolve(req)
         })
         mp.on('streamInitialized', () => {
@@ -299,6 +301,7 @@
         })
         mp.on('error', (e: any) => fail(`The stream stopped (${e?.error?.message ?? 'dash error'}).`))
         mp.initialize(el, blobUrl, false, resumeAt > 5 ? resumeAt : undefined)
+        curSrc = { url: v.url, kind: 'dash', headers, converted: false }
         play()
         return
       }
@@ -307,7 +310,7 @@
       return
     }
     // downloaded files are served with CORS, so frames can be grabbed for screenshots
-    el.crossOrigin = v.local && /^http:\/\/klocal\./.test(v.url) ? 'anonymous' : null
+    el.crossOrigin = v.local && isMedia(v.url, 'klocal') ? 'anonymous' : null
     el.src = v.local ? v.url : stream(v.url, headers)
     curSrc = { url: el.src, kind: 'file', headers: [], converted: false }
     el.load()
@@ -323,16 +326,6 @@
     hls = dash = jassub = null
     if (blobUrl) { URL.revokeObjectURL(blobUrl); blobUrl = '' }
     if (el) { el.removeAttribute('src'); el.load() }
-  }
-
-  /** Makes every relative address in a DASH manifest absolute by pinning a base address at its top. */
-  function absolutize(xml: string, url: string): string {
-    const dir = url.split(/[?#]/)[0].replace(/[^/]*$/, '')
-    const hasBase = /<MPD[^>]*>\s*(?:<ProgramInformation[\s\S]*?<\/ProgramInformation>\s*)?<BaseURL>/i.test(xml)
-    if (hasBase) {
-      return xml.replace(/(<MPD[^>]*>[\s\S]*?<BaseURL>)([^<]*)(<\/BaseURL>)/i, (_m, a, b, c) => a + new URL(b.trim(), dir).href + c)
-    }
-    return xml.replace(/(<MPD[^>]*>)/i, `$1<BaseURL>${dir.replace(/&/g, '&amp;')}</BaseURL>`)
   }
 
   function play() { el?.play().catch(() => { /* blocked until the next interaction; the button still works */ }) }
@@ -552,12 +545,12 @@
     } catch { /* the window refused; stay as is */ }
   }
   // ---- Koma's own picture in picture: a small always-on-top window that plays the same stream
-  let curSrc: { url: string; kind: 'hls' | 'file'; headers: [string, string][]; converted: boolean } | null = null
+  let curSrc: { url: string; kind: 'hls' | 'dash' | 'file'; headers: [string, string][]; converted: boolean } | null = null
   let pipOpen = $state(false)
   let pipOffs: (() => void)[] = []
   async function pip() {
     if (pipOpen) { await emit('pip-close', {}); return }
-    if (!el || !curSrc) { toast('Mini player isn’t available for this kind of stream.', 'info', 3500); return }
+    if (!el || !curSrc) { toast('The video is still loading. Try the mini player again in a moment.', 'info', 3500); return }
     const src = curSrc
     const at = el.currentTime
     const wasPaused = el.paused

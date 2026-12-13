@@ -1,4 +1,5 @@
-import { invoke, convertFileSrc } from '@tauri-apps/api/core'
+import { invoke } from '@tauri-apps/api/core'
+import { media } from './media'
 
 export type Kind = 'anime' | 'manga'
 export interface Media { id: number; kind: Kind; title: string; cover_url: string | null }
@@ -232,9 +233,9 @@ export const downloadsDir = () => invoke<string>('downloads_dir')
 /** Remote art through the Rust disk cache. Optional headers (e.g. Referer) ride along. */
 export function img(url: string | null | undefined, headers?: [string, string][]): string {
   if (!url) return ''
-  const base = convertFileSrc(url, 'kimg')
+  const base = media(url, 'kimg')
   if (!headers || headers.length === 0) return base
   return base + '?h=' + encodeURIComponent(JSON.stringify(Object.fromEntries(headers)))
 }
 /** A downloaded file, relative to the downloads folder. */
-export const local = (rel: string) => convertFileSrc(rel, 'klocal')
+export const local = (rel: string) => media(rel, 'klocal')

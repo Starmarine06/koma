@@ -3,12 +3,13 @@
   import { emit, listen } from '@tauri-apps/api/event'
   import { invoke } from '@tauri-apps/api/core'
   import { getCurrentWindow } from '@tauri-apps/api/window'
-  import { stream } from './stream'
+  import { stream, absolutize } from './stream'
+  import { isMedia } from './media'
   import Icon from './Icon.svelte'
   import { activeAt, cleanCueText, parseCues, sniffFormat, type Cue } from './subs'
 
   interface PTrack { id: string; label: string; kind: 'ext' | 'hls' | 'file'; url?: string; idx?: number; text?: string }
-  interface Init { tracks: PTrack[]; subId: string; subDelay: number; subStyle: string; subBg: string; subLocal: boolean; url: string; kind: 'hls' | 'file'; headers: [string, string][]; converted: boolean; time: number; paused: boolean; title: string; rate: number; volume: number }
+  interface Init { tracks: PTrack[]; subId: string; subDelay: number; subStyle: string; subBg: string; subLocal: boolean; url: string; kind: 'hls' | 'dash' | 'file'; headers: [string, string][]; converted: boolean; time: number; paused: boolean; title: string; rate: number; volume: number }
 
   let el: HTMLVideoElement | undefined = $state()
   let title = $state('')
@@ -19,6 +20,8 @@
   let bar = $state(true)
   let hide: number | undefined
   let hls: any = null
+  let dash: any = null
+  let blobUrl = ''
   let headers: [string, string][] = []
   let local = false
   let tracks = $state<PTrack[]>([])
@@ -125,6 +128,19 @@
         return
       }
     }
+    if (i.kind === 'dash') {
+      const dashjs = await import('dashjs')
+      const text = absolutize(await (await fetch(stream(i.url, i.headers))).text(), i.url)
+      blobUrl = URL.createObjectURL(new Blob([text], { type: 'application/dash+xml' }))
+      dash = dashjs.MediaPlayer().create()
+      dash.updateSettings({ streaming: { text: { defaultEnabled: false } } })
+      dash.addRequestInterceptor((req: any) => {
+        if (!req.url.startsWith('blob:') && !isMedia(req.url, 'kstream')) req.url = stream(req.url, i.headers)
+        return Promise.resolve(req)
+      })
+      dash.initialize(el, blobUrl, !i.paused, i.time > 1 ? i.time : undefined)
+      return
+    }
     el.src = i.url
     el.addEventListener('loadedmetadata', begin, { once: true })
     el.load()
@@ -138,6 +154,8 @@
     try { jassub?.destroy?.() } catch { /* gone */ }
     await emit('pip-closed', { time: el?.currentTime ?? 0, ended: !!el?.ended, back, sub: subId })
     try { hls?.destroy() } catch { /* gone */ }
+    try { dash?.destroy() } catch { /* gone */ }
+    if (blobUrl) URL.revokeObjectURL(blobUrl)
     try { await invoke('pip_close') } catch { win.close().catch(() => {}) }
   }
 

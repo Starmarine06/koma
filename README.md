@@ -1,6 +1,6 @@
 # Koma
 
-A fast Windows app for tracking, watching and reading. AniList sync, an mpv-powered player, a manga reader, offline downloads, and a UI you can restyle.
+A fast Windows and Linux app for tracking, watching and reading. AniList sync, an mpv-powered player, a manga reader, offline downloads, and a UI you can restyle.
 
 **Koma includes no anime or manga and links to none.** You add sources yourself, from repos you choose to trust, and you are responsible for what they show and for following the rules where you live.
 
@@ -22,16 +22,30 @@ A fast Windows app for tracking, watching and reading. AniList sync, an mpv-powe
 Download from the Releases page (portable zip or installer). The build is unsigned, so Windows SmartScreen may warn: choose **More info**, then **Run anyway**.
 Playback needs [mpv](https://mpv.io) on your PATH (for example `scoop install mpv`) or its path set in Settings, Playback.
 
+## Install on Linux
+Pick the file for your distribution and install it. Dependencies come in with it.
+
+| Distribution | File | Command |
+|---|---|---|
+| Fedora, openSUSE | `.rpm` | `sudo dnf install ./koma-*.rpm` (openSUSE: `sudo zypper install ./koma-*.rpm`) |
+| Debian 12+, Ubuntu 22.04+, Mint 21+ | `.deb` | `sudo apt install ./koma_*.deb` |
+| Anything else with glibc 2.35+ | `.AppImage` | `chmod +x koma_*.AppImage`, then run it |
+
+Not supported: distributions without WebKitGTK 4.1 or with a glibc older than 2.35 (RHEL 9, Debian 11, Ubuntu 20.04) and musl distributions such as Alpine.
+On Wayland the desktop decides where windows go, so the mini player may not stay on top.
+
 ## Build
 Needs Rust, Node 20+ and the WebView2 runtime.
 
     cd web && npm install && npx tauri build
 
+On Linux, build on Ubuntu 22.04 so the packages run on newer systems. It needs `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `librsvg2-dev`, `libssl-dev` and `rpm`.
+
 Tests: `cargo test --workspace` and `cd web && npm run check`.
 
 ## Privacy
 Your AniList token is stored on this PC only. Koma contacts AniList, AniSkip and the sources you install, nothing else.
-Crashes are written to `%APPDATA%\app.koma.desktop\crash.log`. Nothing is sent anywhere.
+Crashes are written to `%APPDATA%\app.koma.desktop\crash.log` (Linux: `~/.local/share/app.koma.desktop/crash.log`). Nothing is sent anywhere.
 
 ## Android (Mihon and Aniyomi) extensions
 Koma reads Mihon and Aniyomi repo indexes (`index.pb` or JSON), downloads the APK you pick, converts it, and runs it on a Java host that Koma starts only when needed, hidden and bound to 127.0.0.1. Set it up in Settings, Sources. It downloads the host once (about 180 MB, checked against a pinned checksum) and needs Java 21+ and Python 3 (Koma downloads both if missing). Extensions are third-party code that runs on your PC with network access: add only repos you trust.

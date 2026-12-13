@@ -29,7 +29,7 @@ pub fn sniff(b: &[u8]) -> &'static str {
     }
 }
 
-fn query_param(query: &str, key: &str) -> Option<String> {
+pub(crate) fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|kv| {
         kv.strip_prefix(&format!("{key}=")).map(|v| {
             urlencoding::decode(v)
@@ -120,7 +120,7 @@ pub fn parse_range(h: &str) -> Option<(u64, Option<u64>)> {
     Some((start, end))
 }
 
-fn kind_of(file: &Path, head: &[u8]) -> String {
+pub(crate) fn kind_of(file: &Path, head: &[u8]) -> String {
     match file
         .extension()
         .and_then(|e| e.to_str())
@@ -224,7 +224,14 @@ fn cache_get(key: &str, playlist: bool) -> Option<(String, String, std::sync::Ar
     let ttl = if playlist { 20 } else { 1800 };
     (at.elapsed().as_secs() < ttl).then(|| (ctype.clone(), fin.clone(), body.clone()))
 }
-fn cache_put(key: String, ctype: String, fin: String, body: Vec<u8>) {
+/// Largest piece the Linux media server remembers.
+#[cfg(target_os = "linux")]
+pub(crate) const CACHE_PIECE: u64 = CACHE_ITEM_MAX as u64;
+#[cfg(target_os = "linux")]
+pub(crate) fn is_cached(key: &str) -> bool {
+    cache_get(key, false).is_some()
+}
+pub(crate) fn cache_put(key: String, ctype: String, fin: String, body: Vec<u8>) {
     if body.len() > CACHE_ITEM_MAX {
         return;
     }
@@ -381,6 +388,8 @@ mod tests {
         assert!(inside(root, "Show/1/001.jpg").is_some());
         assert!(inside(root, "../secret.txt").is_none());
         assert!(inside(root, "a/../../b").is_none());
+        // a drive letter is only special on Windows; elsewhere it is an ordinary folder name under root
+        #[cfg(windows)]
         assert!(inside(root, "C:/windows/win.ini").is_none());
         assert!(inside(root, "/etc/passwd").is_none());
         assert!(inside(root, r"\\server\share").is_none());

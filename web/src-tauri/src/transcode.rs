@@ -27,6 +27,7 @@ pub fn clean(app: &AppHandle) {
 
 fn base_cmd(ff: &PathBuf, headers: &[(String, String)]) -> Command {
     let mut c = Command::new(ff);
+    koma_engine::host_env(c.as_std_mut());
     c.args(["-hide_banner", "-nostdin"]);
     if !headers.is_empty() {
         let h: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
@@ -68,6 +69,13 @@ async fn probe(ff: &PathBuf, url: &str, headers: &[(String, String)]) -> (String
     out
 }
 
+/// Some distributions (Fedora, openSUSE) ship ffmpeg without x264; their build has OpenH264 instead.
+async fn has_x264(ff: &PathBuf) -> bool {
+    let mut c = base_cmd(ff, &[]);
+    c.arg("-encoders").stderr(Stdio::null());
+    c.output().await.map(|o| String::from_utf8_lossy(&o.stdout).contains("libx264")).unwrap_or(true)
+}
+
 /// Returns None when the player can read the file directly; otherwise starts converting it and returns
 /// the playlist path (relative to the transcode folder, served by `ktrans`).
 #[tauri::command]
@@ -96,8 +104,10 @@ pub async fn transcode_open(
     c.args(["-loglevel", "error", "-i", &url, "-map", "0:v:0", "-map", "0:a:0?", "-sn"]);
     if v == "h264" {
         c.args(["-c:v", "copy"]);
-    } else {
+    } else if has_x264(&ff).await {
         c.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-vf", "scale=-2:min(1080\\,ih)"]);
+    } else {
+        c.args(["-c:v", "libopenh264", "-b:v", "5M", "-pix_fmt", "yuv420p", "-vf", "scale=-2:min(1080\\,ih)"]);
     }
     c.args(["-c:a", "aac", "-b:a", "192k", "-ac", "2"]);
     c.args(["-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_flags", "independent_segments"]);

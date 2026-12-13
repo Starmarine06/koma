@@ -92,7 +92,7 @@ export async function playEpisode(c: Ctx) {
 /** Hands the stream to mpv. Kept for people who prefer it, and as a fallback when a stream won't play in Koma. */
 export async function playExternal(c: Ctx, video?: api.Video) {
   if (playback.busy) return
-  if (!data.mpv) { toast('mpv wasn’t found. Install it (scoop install mpv) or set its path in Settings.', 'error', 7000); return }
+  if (!data.mpv) { toast('mpv wasn’t found. Install it or set its path in Settings.', 'error', 7000); return }
   playback.busy = true
   try {
     const ch = c.chapters[c.index]
