@@ -1,6 +1,6 @@
 """Starts the installed app and checks, from inside its own window, that the UI renders and video plays.
 Uses WebKitWebDriver when the distribution has it; otherwise only checks that the app stays up."""
-import base64, json, os, shutil, subprocess, sys, time, urllib.request
+import json, os, shutil, subprocess, sys, time, urllib.request
 
 app = sys.argv[1]
 driver = shutil.which("WebKitWebDriver")
@@ -11,9 +11,16 @@ def fail(msg):
     sys.exit(1)
 
 
-if not driver or app.endswith(".AppImage"):
+def xshot(name):
+    """What is on the X display, which is what a user would see."""
+    subprocess.run(["import", "-window", "root", f"shots/{name}.png"], timeout=60)
+
+
+def launch():
+    """Starts the app the way a user does, with no automation attached."""
     p = subprocess.Popen([app])
     time.sleep(25)
+    xshot("launch")
     if p.poll() is not None:
         fail(f"the app exited with {p.returncode}")
     crash = os.path.expanduser("~/.local/share/app.koma.desktop/crash.log")
@@ -22,6 +29,12 @@ if not driver or app.endswith(".AppImage"):
     if not os.path.exists(os.path.expanduser("~/.local/share/app.koma.desktop/koma.db")):
         fail("the app never created its database")
     p.terminate()
+    p.wait(timeout=30)
+
+
+launch()
+print("launch: the app stays up", flush=True)
+if not driver or app.endswith(".AppImage"):
     print("PASS: installed and running (no WebDriver here, so playback was not checked)")
     sys.exit(0)
 
@@ -38,6 +51,10 @@ def call(method, path, body=None):
         return json.load(urllib.request.urlopen(req, timeout=120))["value"]
     except urllib.error.HTTPError as e:
         fail(f"{path}: {e.read().decode()[:500]}")
+    except OSError as e:
+        xshot("stuck")
+        subprocess.run("ps -eo pid,ppid,stat,wchan:32,args", shell=True)
+        fail(f"{path}: {e}")
 
 
 sid = call("POST", "/session", {"capabilities": {"alwaysMatch": {
@@ -50,12 +67,7 @@ def run(script):
     return call("POST", base + "/execute/async", {"script": script, "args": []})
 
 
-def shot(name):
-    png = call("GET", base + "/screenshot")
-    open(f"shots/{name}.png", "wb").write(base64.b64decode(png))
-
-
-shot("home")
+xshot("home")
 ui = run("const done = arguments[0]; done({text: document.body.innerText.slice(0, 300), kids: document.getElementById('app').children.length})")
 print("UI:", ui)
 if not ui["kids"]:
@@ -88,7 +100,7 @@ const done = arguments[0];
 })().catch((e) => done({ error: String(e) }));
 """)
 print("checks:", checks)
-shot("playing")
+xshot("playing")
 call("DELETE", base)
 server.terminate()
 

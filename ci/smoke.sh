@@ -6,12 +6,12 @@ kind="$1"
 if command -v dnf >/dev/null; then
     # exactly the user's command; it must pull in everything the app needs
     dnf install -y ./out/*.rpm
-    dnf install -y xorg-x11-server-Xvfb dbus-daemon python3
+    dnf install -y xorg-x11-server-Xvfb dbus-daemon python3 ImageMagick procps-ng
     dnf install -y /usr/bin/WebKitWebDriver || true
 elif command -v zypper >/dev/null; then
     zypper --non-interactive --gpg-auto-import-keys refresh
     zypper --non-interactive --no-gpg-checks install --allow-unsigned-rpm ./out/*.rpm
-    zypper --non-interactive install xorg-x11-server-Xvfb dbus-1 xvfb-run || zypper --non-interactive install xorg-x11-server-Xvfb dbus-1
+    zypper --non-interactive install xorg-x11-server-Xvfb /usr/bin/dbus-run-session python3 ImageMagick procps
     zypper --non-interactive install webkit2gtk-4_1-driver || true
 else
     export DEBIAN_FRONTEND=noninteractive
@@ -22,7 +22,7 @@ else
     else
         apt-get install -y ./out/*.deb
     fi
-    apt-get install -y xvfb xauth dbus python3
+    apt-get install -y xvfb xauth dbus python3 imagemagick procps
     apt-get install -y webkit2gtk-driver || true
 fi
 
