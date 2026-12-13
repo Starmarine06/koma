@@ -392,6 +392,7 @@ mod tests {
         #[cfg(windows)]
         assert!(inside(root, "C:/windows/win.ini").is_none());
         assert!(inside(root, "/etc/passwd").is_none());
+        #[cfg(windows)]
         assert!(inside(root, r"\\server\share").is_none());
     }
 
