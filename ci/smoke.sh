@@ -11,7 +11,8 @@ if command -v dnf >/dev/null; then
 elif command -v zypper >/dev/null; then
     zypper --non-interactive --gpg-auto-import-keys refresh
     zypper --non-interactive --no-gpg-checks install --allow-unsigned-rpm ./out/*.rpm
-    zypper --non-interactive install xorg-x11-server-Xvfb /usr/bin/dbus-run-session python3 ImageMagick procps
+    zypper --non-interactive install xorg-x11-server-Xvfb dbus-1-daemon python3 ImageMagick procps
+    command -v dbus-run-session || zypper --non-interactive install dbus-1-tools
     zypper --non-interactive install webkit2gtk-4_1-driver || true
 else
     export DEBIAN_FRONTEND=noninteractive
