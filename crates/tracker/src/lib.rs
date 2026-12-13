@@ -157,6 +157,21 @@ const SEARCH_Q: &str = "query($q:String,$type:MediaType){Page(perPage:30){media(
 const TRENDING_Q: &str = "query($type:MediaType){Page(perPage:30){media(type:$type,sort:TRENDING_DESC){id title{romaji english} coverImage{large}}}}";
 const DETAIL_Q: &str = "query($id:Int){Media(id:$id){id type title{romaji english native} synonyms coverImage{large} bannerImage description(asHtml:false) episodes chapters duration format averageScore popularity favourites genres status idMal season seasonYear nextAiringEpisode{episode airingAt} studios(isMain:true){nodes{name}} allStudios:studios{edges{isMain node{id name isAnimationStudio}}} source startDate{year month day} endDate{year month day} characters(sort:[ROLE,RELEVANCE],perPage:12){edges{role node{id name{full} image{medium}} voiceActors(language:JAPANESE){id name{full} image{medium}}}} staff(sort:RELEVANCE,perPage:18){edges{role node{id name{full} image{medium}}}} tags{name rank isMediaSpoiler} trailer{id site} relations{edges{relationType node{id type format title{romaji english} coverImage{large}}}} recommendations(sort:RATING_DESC,perPage:12){nodes{mediaRecommendation{id type title{romaji english} coverImage{large}}}}}}";
 
+/// AniList allows only so many requests a minute, and says how long to wait when that is used up.
+/// Waits that out and asks again, so a busy moment (startup, mostly) is a short delay and not an error.
+async fn send_patiently(req: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
+    for attempt in 1..=2u64 {
+        let Some(again) = req.try_clone() else { break };
+        let res = again.send().await?;
+        if res.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(res);
+        }
+        let asked = res.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        tokio::time::sleep(std::time::Duration::from_secs(asked.unwrap_or(5 * attempt).min(65))).await;
+    }
+    req.send().await
+}
+
 fn type_str(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Anime => "ANIME",
@@ -503,7 +518,11 @@ impl AniList {
         if let Some(t) = self.token.read().unwrap().as_ref() {
             req = req.bearer_auth(t);
         }
-        let body: Value = req.send().await?.json().await?;
+        let res = send_patiently(req).await?;
+        if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(TrackerError::Api("too many requests, try again in a minute".into()));
+        }
+        let body: Value = res.json().await?;
         if let Some(errs) = body.get("errors") {
             return Err(TrackerError::Api(errs.to_string()));
         }
@@ -796,5 +815,39 @@ mod tests {
         assert_eq!(d.cast[0].role.as_deref(), Some("main"));
         assert_eq!(d.cast[0].voice.as_ref().unwrap().id, 21);
         assert_eq!((d.staff[0].id, d.staff[0].role.as_deref()), (31, Some("Director")));
+    }
+}
+
+#[cfg(test)]
+mod patience_tests {
+    use super::send_patiently;
+    use std::io::{Read, Write};
+
+    /// Answers each connection with the next status in the list, then returns the address.
+    fn server(statuses: &'static [&'static str]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (status, stream) in statuses.iter().zip(listener.incoming()) {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn waits_and_asks_again_after_too_many_requests() {
+        let url = server(&["429 Too Many Requests", "200 OK"]);
+        let res = send_patiently(reqwest::Client::new().get(url)).await.unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn gives_up_after_three_tries() {
+        let url = server(&["429 Too Many Requests", "429 Too Many Requests", "429 Too Many Requests"]);
+        let res = send_patiently(reqwest::Client::new().get(url)).await.unwrap();
+        assert_eq!(res.status(), 429);
     }
 }
