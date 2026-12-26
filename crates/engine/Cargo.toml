@@ -25,3 +25,6 @@ librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 librqbit = "9.1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography"] }

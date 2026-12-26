@@ -16,7 +16,7 @@ const nice = (s?: string | null) => (s ? s.replaceAll('_', ' ').toLowerCase().re
 export function mediaTip(id: number): () => Promise<Tip | null> {
   return async () => {
     const k = String(id)
-    if (!cache.has(k)) remember(k, api.mediaDetail(id))
+    if (!cache.has(k)) remember(k, api.mediaTipData(id))
     let d: api.MediaDetail
     try { d = await cache.get(k)! } catch { cache.delete(k); return null }
     const unit = d.kind === 'manga' ? 'chapters' : 'episodes'

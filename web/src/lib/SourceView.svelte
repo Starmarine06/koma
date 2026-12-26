@@ -4,7 +4,7 @@
   import Icon from './Icon.svelte'
   import { entryFor } from './session.svelte'
   import { data, downloadFor } from './data.svelte'
-  import { playEpisode, readChapter, downloadChapter, type Ctx } from './playback.svelte'
+  import { playEpisode, readChapter, downloadChapter, downloadResume, streamResume, type Ctx } from './playback.svelte'
   import { chapterNumber, fmtDate, errText, clock } from './util'
   import { reader, openReader } from './readerstate.svelte'
 
@@ -43,7 +43,14 @@
   const nextIdx = $derived(Math.max(0, nextIndex(chapters, nums, progress, media ? media.id : null, kind)))
   $effect(() => {
     resume = 0
-    if (kind === 'anime' && chapters[nextIdx]) api.resumeGet(`${sourceId}|${chapters[nextIdx].url}`).then((s) => (resume = s)).catch(() => {})
+    if (kind === 'anime' && chapters[nextIdx]) {
+      // a downloaded episode is resumed under its shared download key (see playback.svelte.ts)
+      const next = chapters[nextIdx]
+      const dl = media ? downloadFor(media.id, 'anime', next.name) : undefined
+      const done = dl && dl.state === 'done' ? dl : null
+      const got = done ? downloadResume(done, sourceId, next.url) : streamResume(media?.id, sourceId, next)
+      got.then((s) => (resume = s)).catch(() => {})
+    }
   })
 
   const ctxFor = (i: number): Ctx => ({

@@ -50,7 +50,10 @@ pub async fn serve_remote(
         Ok(u) => u.into_owned(),
         Err(_) => return reply(400, "text/plain", vec![]),
     };
-    if net::check_url_app(&url, NetPolicy::app()).is_err() {
+    // A manga-engine image comes as an engine address (no port, no password). It's fetched by the engine module,
+    // which adds the credentials and only talks to the engine's own API. Anything else must pass the app's URL check.
+    let engine_img = koma_engine::engine::is_engine_url(&url);
+    if !engine_img && net::check_url_app(&url, NetPolicy::app()).is_err() {
         return reply(403, "text/plain", vec![]);
     }
     let headers = query_param(&query, "h").unwrap_or_default();
@@ -63,15 +66,20 @@ pub async fn serve_remote(
     {
         return reply(200, sniff(&bytes), bytes);
     }
-    let mut req = http.get(&url);
-    if let Ok(serde_json::Value::Object(m)) = serde_json::from_str(&headers) {
-        for (k, v) in m {
-            if let Some(v) = v.as_str() {
-                req = req.header(k, v);
+    let sent = if engine_img {
+        koma_engine::engine::engine_image(&url).await
+    } else {
+        let mut req = http.get(&url);
+        if let Ok(serde_json::Value::Object(m)) = serde_json::from_str(&headers) {
+            for (k, v) in m {
+                if let Some(v) = v.as_str() {
+                    req = req.header(k, v);
+                }
             }
         }
-    }
-    match req.send().await.and_then(|r| r.error_for_status()) {
+        req.send().await.map_err(|e| e.to_string())
+    };
+    match sent.and_then(|r| r.error_for_status().map_err(|e| e.to_string())) {
         Ok(r) => match r.bytes().await {
             Ok(b) => {
                 let _ = std::fs::create_dir_all(&dir);

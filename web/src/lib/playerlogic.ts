@@ -34,3 +34,45 @@ export const MAX_STALL_RETRIES = 3
 export function showKey(id: number | undefined | null, title: string): string {
   return id ? String(id) : title
 }
+
+/** A name that only says which slot the track is in (ffmpeg's `audio_1`, a bare `Track 2`) is not a real name. */
+function isSlotName(name: string): boolean {
+  return /^audio[_ ]?\d+$/i.test(name) || /^track \d+$/i.test(name)
+}
+
+/**
+ * Labels for a stream's audio tracks, in order. A real track name wins, then the language. Tracks that would
+ * share a label get a number ("eng 1", "eng 2") so each one can be picked and remembered on its own.
+ */
+export function audioLabels(tracks: { name?: string; lang?: string }[]): string[] {
+  const base = tracks.map((t, i) => {
+    const name = (t.name ?? '').trim()
+    const lang = (t.lang ?? '').trim()
+    if (name && !isSlotName(name)) return name
+    if (lang) return lang
+    return `Track ${i + 1}`
+  })
+  const count = new Map<string, number>()
+  for (const b of base) count.set(b.toLowerCase(), (count.get(b.toLowerCase()) ?? 0) + 1)
+  const seen = new Map<string, number>()
+  return base.map((b) => {
+    const k = b.toLowerCase()
+    if ((count.get(k) ?? 0) < 2) return b
+    const n = (seen.get(k) ?? 0) + 1
+    seen.set(k, n)
+    return `${b} ${n}`
+  })
+}
+
+/**
+ * Index of the audio track to pick for a remembered label. A numbered label ("eng 2") only matches exactly,
+ * so it never lands on a different track in the same language.
+ */
+export function pickAudio(labels: string[], want: string | undefined | null): number {
+  const w = (want ?? '').trim().toLowerCase()
+  if (!w) return -1
+  const exact = labels.findIndex((l) => (l ?? '').trim().toLowerCase() === w)
+  if (exact >= 0) return exact
+  if (/ \d+$/.test(w)) return -1
+  return matchLabel(labels, want)
+}

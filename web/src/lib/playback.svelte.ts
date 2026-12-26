@@ -8,6 +8,7 @@ import { openReader } from './readerstate.svelte'
 import { openPlayer, playerPrefs, getShowPrefs } from './playerstate.svelte'
 import { showKey } from './playerlogic'
 import { langWords } from './subs'
+import { migrateResume } from './resumemigrate'
 import { nextIndex } from './next'
 import { openMedia } from './nav.svelte'
 
@@ -51,6 +52,37 @@ export function rememberStream(key: string, videos: PVideo[], idx: number, via: 
   try { localStorage.setItem(SAVED, JSON.stringify(Object.fromEntries(keep))) } catch { /* storage full: not essential */ }
 }
 
+/**
+ * Resume key for a downloaded episode. The show page and the Downloads tab both play the same file, so both use
+ * this key and share one position. Downloads without a media link fall back to their own id.
+ */
+export function downloadKey(d: { id: number; media_id: number; chapter: string }): string {
+  return d.media_id ? `dl|${d.media_id}|${d.chapter}` : `dl|${d.id}`
+}
+
+/** Old keys a downloaded episode may have been resumed under: its id, and the source's chapter key. */
+export function legacyDownloadKeys(downloadId: number, sourceId: string, chapterUrl: string): string[] {
+  return [`dl|${downloadId}`, ...(sourceId ? [`${sourceId}|${chapterUrl}`] : [])]
+}
+
+/** The saved position for a downloaded episode, moved from its old keys if the shared key has none yet. */
+export function downloadResume(d: { id: number; media_id: number; chapter: string }, sourceId: string, chapterUrl: string): Promise<number> {
+  return migrateResume(
+    { get: api.resumeGet, set: api.resumeSet, clear: api.resumeClear },
+    downloadKey(d),
+    legacyDownloadKeys(d.id, sourceId, chapterUrl),
+  )
+}
+
+/** The saved position for a streamed episode. One saved while it was downloaded is moved back, so deleting the file keeps your place. */
+export function streamResume(mediaId: number | undefined, sourceId: string, ch: { name: string; url: string }): Promise<number> {
+  return migrateResume(
+    { get: api.resumeGet, set: api.resumeSet, clear: api.resumeClear },
+    `${sourceId}|${ch.url}`,
+    mediaId ? [`dl|${mediaId}|${ch.name}`] : [],
+  )
+}
+
 /** Finds the streams for one episode (or its downloaded file) plus anything the player needs to start it. */
 export async function prepareEpisode(c: Ctx, index: number, local?: { id: number } | null): Promise<Prepared> {
   const ch = c.chapters[index]
@@ -58,7 +90,16 @@ export async function prepareEpisode(c: Ctx, index: number, local?: { id: number
   let videos: PVideo[] = []
   let via: string | null = null
   const dl = local ? { id: local.id, state: 'done' } : c.media ? downloadFor(c.media.id, 'anime', ch.name) : undefined
+  let downloaded: { id: number; media_id: number; chapter: string } | undefined
+  if (!local && !(dl && dl.state === 'done')) await streamResume(c.media?.id, c.sourceId, ch)
   if (dl && dl.state === 'done') {
+    // the Downloads tab only knows the id, so its record supplies the media and chapter for the shared key
+    const row: api.Download | undefined = local
+      ? (await api.downloadList().catch(() => [] as api.Download[])).find((x) => x.id === local.id)
+      : (dl as api.Download)
+    downloaded = row ? { id: row.id, media_id: row.media_id, chapter: row.chapter } : { id: dl.id, media_id: 0, chapter: '' }
+    // moves a position saved under an old key over to the shared one, so Player finds it
+    await downloadResume(downloaded, c.sourceId, ch.url)
     const [file] = await api.downloadFiles(dl.id)
     if (!file) throw new Error('That download has no video file')
     const subs = await api.downloadSubs(dl.id).catch(() => [])
@@ -79,7 +120,7 @@ export async function prepareEpisode(c: Ctx, index: number, local?: { id: number
     if (videos.length === 0) throw failure ?? new Error('No installed source has streams for this episode')
   }
   const first = pickVideo(videos, await pref('quality', 'auto'), await pref('stream_flavour', 'any'))
-  return { videos, pick: Math.max(0, videos.indexOf(first!)), number, key: local ? 'dl|' + local.id : `${c.sourceId}|${ch.url}`, via }
+  return { videos, pick: Math.max(0, videos.indexOf(first!)), number, key: downloaded ? downloadKey(downloaded) : `${c.sourceId}|${ch.url}`, via }
 }
 
 /** Plays an episode in Koma's own player, or in mpv when that is chosen in Settings. */
@@ -143,7 +184,8 @@ export async function markWatched(c: Ctx, number: number) {
       const md = await api.mediaDetail(c.media.id).catch(() => null)
       total = (c.media.kind === 'anime' ? md?.episodes : md?.chapters) ?? null
     }
-    await setProgress(c.media, number, total)
+    // setProgress waits for the list to load and refuses to lower progress, so nothing is written in those cases
+    if (!(await setProgress(c.media, number, total))) return
     toast(`Episode ${number} marked watched on AniList`, 'ok')
     // a couple of episodes into a show that is still airing: follow it, so each new episode gets a reminder
     if (c.media.kind === 'anime' && number >= 2) {

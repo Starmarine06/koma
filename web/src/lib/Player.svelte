@@ -3,7 +3,7 @@
   import * as api from './api'
   import Icon from './Icon.svelte'
   import { player, playerPrefs, savePlayerPrefs, playerDefaults, SUB_FONTS, getShowPrefs, setShowPrefs, type ShowPrefs } from './playerstate.svelte'
-  import { matchLabel, stepVolume, countdownStep, shouldReconnect, showKey, STALL_MS } from './playerlogic'
+  import { matchLabel, stepVolume, countdownStep, shouldReconnect, showKey, audioLabels, pickAudio, STALL_MS } from './playerlogic'
   import { logPlayed } from './activity.svelte'
   import { prepareEpisode, rememberStream, forgetStreams, markWatched, playExternal, type PVideo, type Ctx } from './playback.svelte'
   import { stream, streamKind, absolutize } from './stream'
@@ -169,6 +169,7 @@
   function teardown() {
     clearTimeout(subRaf)
     clearInterval(healthTimer)
+    releaseThumb() // the next episode must not show this one's previews
     try { hls?.destroy() } catch { /* already gone */ }
     try { dash?.destroy?.() } catch { /* already gone */ }
     try { jassub?.destroy?.() } catch { /* already gone */ }
@@ -304,7 +305,8 @@
             play()
           })
           hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
-            audio = hls.audioTracks.map((t: any, i: number) => ({ id: i, label: t.name || t.lang || `Track ${i + 1}` }))
+            const labels = audioLabels(hls.audioTracks.map((t: any) => ({ name: t.name, lang: t.lang })))
+            audio = labels.map((label, i) => ({ id: i, label }))
             audioSel = hls.audioTrack
             applyAudioPref()
           })
@@ -349,7 +351,8 @@
             levels = reps.map((r) => ({ id: r.index ?? r.id, label: r.height ? `${r.height}p` : `${Math.round((r.bitrateInKbit ?? r.bandwidth / 1000) || 0)} kbps` })).sort((a, b) => parseInt(b.label) - parseInt(a.label))
             level = -1
             const at: any[] = mp.getTracksFor('audio') ?? []
-            audio = at.map((t, i) => ({ id: i, label: (t.labels?.[0]?.text ?? t.lang ?? `Track ${i + 1}`) as string }))
+            const labels = audioLabels(at.map((t) => ({ name: t.labels?.[0]?.text, lang: t.lang })))
+            audio = labels.map((label, i) => ({ id: i, label }))
             audioSel = Math.max(0, at.findIndex((t) => t === mp.getCurrentTrackFor('audio')))
             applyAudioPref()
             applyQualityPref()
@@ -376,6 +379,8 @@
   function teardownEngines() {
     clearInterval(healthTimer)
     clearTimeout(subRaf)
+    thumbBroken = false // a new source gets its own try at previews
+    releaseThumb()
     try { hls?.destroy() } catch { /* gone */ }
     try { dash?.destroy?.() } catch { /* gone */ }
     try { jassub?.destroy?.() } catch { /* gone */ }
@@ -754,7 +759,7 @@
   }
   /** Picks the audio language this show had last time, if this stream has it. */
   function applyAudioPref() {
-    const hit = matchLabel(audio.map((a) => a.label), showPrefs().audio)
+    const hit = pickAudio(audio.map((a) => a.label), showPrefs().audio)
     if (hit >= 0 && audio[hit].id !== audioSel) setAudio(audio[hit].id)
   }
   function switchSource(i: number) {
@@ -806,6 +811,7 @@
   async function onEnded() {
     ended = true
     playing = false
+    keepAwake(false)
     await saveResume()
     if (sleepMode === 'end') { sleepMode = 'off'; return }
     if (!hasNext) return
@@ -874,7 +880,7 @@
   function wake() {
     chrome = true
     clearTimeout(chromeTimer)
-    chromeTimer = window.setTimeout(() => { if (playing && menu === 'none') chrome = false }, playerPrefs.hideDelay * 1000)
+    chromeTimer = window.setTimeout(() => { if (playing && menu === 'none' && hoverAt === null && !seeking) chrome = false }, playerPrefs.hideDelay * 1000)
   }
   $effect(() => { if (!playing || menu !== 'none') { chrome = true; clearTimeout(chromeTimer) } else wake() })
 
@@ -980,9 +986,104 @@
     if (!duration) return
     hoverAt = frac(e) * duration
     if (seeking) time = hoverAt
+    thumbSet(hoverAt)
+  }
+  function barLeave() {
+    hoverAt = null
+    wake() // the controls stay up while the pointer is on the bar, so their countdown starts again now
+    // keep the preview reader a few seconds in case the pointer comes straight back, then let it go
+    clearTimeout(thumbIdle)
+    thumbIdle = window.setTimeout(releaseThumb, 5000)
   }
   // a drag that the system cancels must not leave the clock frozen
   function barCancel() { seeking = false }
+
+  // ================= seek bar previews =================
+  // A second, muted element reads the same video: direct files at the same address, HLS streams at their smallest
+  // quality. DASH and anything the browser refuses are skipped without a message. Frames are drawn only while the pointer is over the bar, so playback
+  // keeps its own connection and decoder.
+  const THUMB_W = 160
+  let thumbVid: HTMLVideoElement | null = null
+  let thumbHls: any = null
+  let thumbCv = $state<HTMLCanvasElement | undefined>()
+  let thumbOn = $state(false)
+  let thumbBroken = false
+  let thumbWant = -1
+  let thumbIdle = 0
+  function thumbDraw() {
+    if (!thumbVid || !thumbCv || thumbVid.readyState < 2 || !thumbVid.videoWidth) return
+    if (thumbCv.width !== THUMB_W) { thumbCv.width = THUMB_W; thumbCv.height = Math.round((THUMB_W * thumbVid.videoHeight) / thumbVid.videoWidth) || 90 }
+    thumbCv.getContext('2d')?.drawImage(thumbVid, 0, 0, thumbCv.width, thumbCv.height)
+  }
+  function thumbSeek() {
+    if (!thumbVid || thumbVid.readyState < 1 || Math.abs(thumbWant - thumbVid.currentTime) < 1) return
+    // a stream has to download each spot, so let one arrive before asking for the next
+    if (thumbHls && thumbVid.seeking) return
+    thumbVid.currentTime = thumbWant
+  }
+  function thumbSet(t: number) {
+    clearTimeout(thumbIdle)
+    if (!curSrc || curSrc.kind === 'dash' || !el || thumbBroken) { thumbOn = false; return }
+    if (!thumbVid) {
+      const v = document.createElement('video')
+      v.muted = true
+      v.preload = 'auto'
+      v.crossOrigin = 'anonymous'
+      v.addEventListener('loadedmetadata', () => { thumbOn = true; thumbSeek() })
+      v.addEventListener('seeked', () => { thumbDraw(); thumbSeek() })
+      v.addEventListener('error', () => { thumbBroken = true; releaseThumb() })
+      thumbVid = v
+      if (curSrc.kind === 'hls') thumbStream(v, curSrc, t)
+      else v.src = el.src
+    }
+    thumbWant = t
+    thumbSeek()
+  }
+  async function thumbStream(v: HTMLVideoElement, src: { url: string; headers: any; converted: boolean }, at: number) {
+    const { default: Hls } = await import('hls.js')
+    if (thumbVid !== v) return // closed or switched while loading
+    const h = new Hls({ startPosition: at, autoStartLoad: false, maxBufferLength: 1, maxMaxBufferLength: 2, backBufferLength: 0, loader: (src.converted ? Hls.DefaultConfig.loader : proxiedLoader(Hls, src.headers)) as any })
+    thumbHls = h
+    h.on(Hls.Events.MANIFEST_PARSED, () => {
+      let low = 0
+      h.levels.forEach((l: any, i: number) => { if ((l.bitrate || 0) < (h.levels[low].bitrate || 0)) low = i })
+      h.currentLevel = low
+      h.startLoad(thumbWant >= 0 ? thumbWant : at)
+    })
+    h.on(Hls.Events.ERROR, (_e: unknown, d: any) => { if (d.fatal && thumbHls === h) { thumbBroken = true; releaseThumb() } })
+    h.loadSource(src.url)
+    h.attachMedia(v)
+  }
+  function releaseThumb() {
+    clearTimeout(thumbIdle)
+    try { thumbHls?.destroy() } catch { /* gone */ }
+    thumbHls = null
+    if (thumbVid) { thumbVid.removeAttribute('src'); thumbVid.load(); thumbVid = null }
+    thumbOn = false
+    thumbWant = -1
+  }
+  // redraw the last frame when the preview box appears, since the frame may have arrived before it was on screen
+  $effect(() => { if (thumbCv) untrack(thumbDraw) })
+
+  // ================= keep the screen awake =================
+  // While a video plays the screen should not dim or lock. The system drops the lock when the window is hidden,
+  // so it is asked for again when the window comes back. Where the browser has no wake lock, nothing happens.
+  let wakeLock: any = null
+  async function keepAwake(on: boolean) {
+    try {
+      if (on && !wakeLock && playing && document.visibilityState === 'visible') {
+        const w = await (navigator as any).wakeLock?.request('screen')
+        if (!w) return
+        if (!playing) { w.release().catch(() => {}); return }
+        wakeLock = w
+        w.addEventListener?.('release', () => { if (wakeLock === w) wakeLock = null })
+      } else if (!on && wakeLock) {
+        const w = wakeLock
+        wakeLock = null
+        await w.release()
+      }
+    } catch { /* not supported here, or refused */ }
+  }
   function barUp(e: PointerEvent) {
     if (!seeking) return
     seeking = false
@@ -1068,11 +1169,17 @@
     root?.focus()
     const fs = () => (fullscreen = !!document.fullscreenElement)
     document.addEventListener('fullscreenchange', fs)
+    // the system drops the screen lock when the window is hidden; take it again when it comes back, if still playing
+    const vis = () => { if (document.visibilityState === 'visible' && playing) keepAwake(true) }
+    document.addEventListener('visibilitychange', vis)
     const cmd = (e: Event) => run((e as CustomEvent<string>).detail)
     window.addEventListener('koma-player', cmd)
     return () => {
       document.removeEventListener('fullscreenchange', fs)
+      document.removeEventListener('visibilitychange', vis)
       window.removeEventListener('koma-player', cmd)
+      keepAwake(false)
+      releaseThumb()
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
       if (pipOpen) emit('pip-close', {})
       saveResume()
@@ -1125,8 +1232,8 @@
   <!-- svelte-ignore a11y_media_has_caption -->
   <video bind:this={el} playsinline preload="auto"
     ontimeupdate={onTime} onloadedmetadata={onMeta} onprogress={onTime} onerror={onError}
-    onplay={() => { playing = true; ended = false; cancelUpNext(); touch('anime', ctx?.media?.id); if (!fsTried && playerPrefs.autoFullscreen) { fsTried = true; toggleFullscreen() } }} onpause={() => { playing = false; saveResume() }}
-    onplaying={() => { buffering = false; playing = true; fromSaved = false; disarmStall(); offerStartOver(); applyAudio(); audioCheck(); if (!remembered) { remembered = true; rememberStream(key, videos, vIdx, via) } }} onwaiting={() => { buffering = true; armStall() }} oncanplay={() => { buffering = false; disarmStall() }}
+    onplay={() => { playing = true; ended = false; cancelUpNext(); touch('anime', ctx?.media?.id); if (!fsTried && playerPrefs.autoFullscreen) { fsTried = true; toggleFullscreen() } }} onpause={() => { playing = false; saveResume(); keepAwake(false) }}
+    onplaying={() => { buffering = false; playing = true; fromSaved = false; disarmStall(); offerStartOver(); applyAudio(); audioCheck(); keepAwake(true); if (!remembered) { remembered = true; rememberStream(key, videos, vIdx, via) } }} onwaiting={() => { buffering = true; armStall() }} oncanplay={() => { buffering = false; disarmStall() }}
     onseeked={onTime} onended={onEnded} ondurationchange={onMeta}
     style:filter={picture}
     onclick={onPictureClick} ondblclick={onDblClick}></video>
@@ -1206,7 +1313,7 @@
 
   <div class="bottom" class:hide={!chrome && playing} onmousedown={(e) => { if (!(e.target as HTMLElement).closest('input')) e.preventDefault() }}>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="seek" bind:this={bar} onpointerdown={barDown} onpointermove={barMove} onpointerup={barUp} onpointerleave={() => (hoverAt = null)} onpointercancel={barCancel} onlostpointercapture={barCancel}
+    <div class="seek" bind:this={bar} onpointerdown={barDown} onpointermove={barMove} onpointerup={barUp} onpointerleave={barLeave} onpointercancel={barCancel} onlostpointercapture={barCancel}
       role="slider" tabindex="-1" aria-label="Seek" aria-valuemin="0" aria-valuemax={Math.round(duration)} aria-valuenow={Math.round(time)} aria-valuetext={clock(time)}>
       <div class="track">
         <div class="buf" style="width: {pct(bufferedTo)}"></div>
@@ -1214,7 +1321,10 @@
         <div class="done" style="width: {pct(time)}"></div>
         <div class="knob" style="left: {pct(time)}"></div>
       </div>
-      {#if hoverAt !== null}<div class="tip" style="left: {pct(hoverAt)}">{clock(hoverAt)}</div>{/if}
+      {#if hoverAt !== null}
+        <div class="tip" style="left: {pct(hoverAt)}">{clock(hoverAt)}</div>
+        {#if thumbOn}<canvas class="thumb" bind:this={thumbCv} style="left: clamp(80px, {pct(hoverAt)}, calc(100% - 80px))"></canvas>{/if}
+      {/if}
     </div>
     <div class="row">
       <button class="ic" onclick={() => go(1)} disabled={!hasPrev} aria-label="Previous episode" title="Previous episode (P)"><Icon name="prev" size={20} /></button>
@@ -1421,6 +1531,7 @@
   .knob { top: 50% !important; bottom: auto !important; width: 13px; height: 13px; margin: -6.5px 0 0 -6.5px; background: #fff; border-radius: 50%; transform: scale(0); transition: transform 0.12s; }
   .seek:hover .knob, .seek:active .knob { transform: scale(1); }
   .tip { position: absolute; bottom: 26px; transform: translateX(-50%); padding: 2px 8px; border-radius: 6px; background: oklch(0 0 0 / 0.85); font-size: 0.8rem; pointer-events: none; }
+  .thumb { position: absolute; bottom: 52px; transform: translateX(-50%); width: 160px; height: auto; border-radius: 6px; border: 2px solid oklch(1 0 0 / 0.6); background: #000; pointer-events: none; }
   .menu {
     animation: pop 0.22s var(--ease) both; transform-origin: bottom right;
     position: absolute; z-index: 8; right: var(--s4); bottom: 92px; width: min(300px, 90%); max-height: min(70%, 520px); overflow-y: auto; padding: var(--s3);

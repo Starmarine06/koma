@@ -92,10 +92,14 @@ fn sub_format(codec: &str) -> Option<(&'static str, &'static str, &'static str)>
     }
 }
 
+/// Most audio tracks a converted file keeps. Each one costs a full AAC encode.
+const MAX_AUDIO: usize = 6;
+
 #[derive(Default, Debug, PartialEq)]
 struct Probe {
     video: String,
-    audio: String,
+    /// (codec, language) of each audio stream, in ffmpeg's order.
+    audio: Vec<(String, String)>,
     /// (codec, language) of each subtitle stream, in ffmpeg's order.
     subs: Vec<(String, String)>,
 }
@@ -118,9 +122,10 @@ async fn probe(ff: &PathBuf, url: &str, headers: &[(String, String)]) -> Probe {
                 p.video = l[i + 7..].split([' ', ',', '(']).next().unwrap_or("").to_lowercase();
             }
             if let Some(i) = l.find("Audio: ")
-                && p.audio.is_empty()
+                && l.contains("Stream #")
             {
-                p.audio = l[i + 7..].split([' ', ',', '(']).next().unwrap_or("").to_lowercase();
+                let codec = l[i + 7..].split([' ', ',', '(']).next().unwrap_or("").to_lowercase();
+                p.audio.push((codec, stream_lang(&l)));
             }
             if let Some(i) = l.find("Subtitle: ")
                 && l.contains("Stream #")
@@ -182,10 +187,50 @@ async fn extract_subs(ff: &PathBuf, tc: &Transcodes, url: &str, headers: &[(Stri
     Vec::new()
 }
 
-/// The finished conversion already in `out`, if there is one.
+/// The variant playlists a master playlist points at (audio groups and video variants).
+fn variant_files(master: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in master.lines().map(str::trim) {
+        if let Some(i) = line.find("URI=\"") {
+            let rest = &line[i + 5..];
+            if let Some(j) = rest.find('"') {
+                files.push(rest[..j].to_owned());
+            }
+        } else if !line.is_empty() && !line.starts_with('#') {
+            files.push(line.to_owned());
+        }
+    }
+    files
+}
+
+/// The ffmpeg `-var_stream_map` value: the video as one variant, then one audio variant per track.
+/// Every audio variant is in the same group, so the player can switch between them. Variant folders are
+/// named `video` and `a0`, `a1`, ...
+fn var_stream_map(audios: &[(String, String)]) -> String {
+    if audios.is_empty() {
+        return "v:0,name:video".into();
+    }
+    let mut parts = vec!["v:0,agroup:aud,name:video".to_string()];
+    for (k, (_, lang)) in audios.iter().enumerate() {
+        let mut p = format!("a:{k},agroup:aud,name:a{k}");
+        let lang: String = lang.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if !lang.is_empty() {
+            p.push_str(&format!(",language:{lang}"));
+        }
+        if k == 0 {
+            p.push_str(",default:yes");
+        }
+        parts.push(p);
+    }
+    parts.join(" ")
+}
+
+/// The finished conversion already in `out`, if there is one: the master playlist and every variant in it
+/// have ended.
 fn read_done(out: &Path) -> Option<Converted> {
-    let list = std::fs::read_to_string(out.join("index.m3u8")).ok()?;
-    if !is_complete(&list) {
+    let master = std::fs::read_to_string(out.join("master.m3u8")).ok()?;
+    let files = variant_files(&master);
+    if files.is_empty() || !files.iter().all(|f| std::fs::read_to_string(out.join(f)).map(|t| is_complete(&t)).unwrap_or(false)) {
         return None;
     }
     serde_json::from_str(&std::fs::read_to_string(out.join("subs.json")).ok()?).ok()
@@ -221,7 +266,7 @@ pub async fn transcode_open(
         return Ok(None);
     }
     let video_ok = p.video == "h264" || p.video == "vp9" || p.video == "vp8" || p.video == "av1";
-    let audio_ok = p.audio.is_empty() || ["aac", "mp3", "opus", "vorbis", "flac"].contains(&p.audio.as_str());
+    let audio_ok = p.audio.iter().all(|(codec, _)| ["aac", "mp3", "opus", "vorbis", "flac"].contains(&codec.as_str()));
     if video_ok && audio_ok {
         return Ok(None);
     }
@@ -233,10 +278,18 @@ pub async fn transcode_open(
         return Ok(Some(done));
     }
     let _ = std::fs::remove_dir_all(&out);
-    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(out.join("video")).map_err(|e| e.to_string())?;
     prune(&root, &name);
+    let audios: Vec<(String, String)> = p.audio.iter().take(MAX_AUDIO).cloned().collect();
+    for k in 0..audios.len() {
+        std::fs::create_dir_all(out.join(format!("a{k}"))).map_err(|e| e.to_string())?;
+    }
     let mut c = base_cmd(&ff, &headers);
-    c.args(["-loglevel", "error", "-i", &url, "-map", "0:v:0", "-map", "0:a:0?", "-sn"]);
+    c.args(["-loglevel", "error", "-i", &url, "-map", "0:v:0"]);
+    for k in 0..audios.len() {
+        c.arg("-map").arg(format!("0:a:{k}"));
+    }
+    c.arg("-sn");
     if p.video == "h264" {
         c.args(["-c:v", "copy"]);
     } else if has_x264(&ff).await {
@@ -245,14 +298,18 @@ pub async fn transcode_open(
         c.args(["-c:v", "libopenh264", "-b:v", "5M", "-pix_fmt", "yuv420p", "-vf", "scale=-2:min(1080\\,ih)"]);
     }
     c.args(["-c:a", "aac", "-b:a", "192k", "-ac", "2"]);
+    // %v is the variant folder (video, a0, a1, ...); the master playlist lists them all
+    let folder = out.display().to_string().replace('\\', "/");
     c.args(["-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_flags", "independent_segments"]);
-    c.arg("-hls_segment_filename").arg(out.join("seg%05d.ts"));
-    c.arg(out.join("index.m3u8"));
+    c.args(["-master_pl_name", "master.m3u8"]);
+    c.arg("-var_stream_map").arg(var_stream_map(&audios));
+    c.arg("-hls_segment_filename").arg(format!("{folder}/%v/seg%05d.ts"));
+    c.arg(format!("{folder}/%v/index.m3u8"));
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let child = c.spawn().map_err(|e| e.to_string())?;
     *tc.child.lock().unwrap() = Some(child);
-    // wait for a few segments so playback can start without stalling right away
-    let list = out.join("index.m3u8");
+    // wait for a few segments of the picture so playback can start without stalling right away
+    let list = out.join("video").join("index.m3u8");
     let mut ready = false;
     for _ in 0..240 {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -272,7 +329,7 @@ pub async fn transcode_open(
         return Err("converting this video took too long to start".into());
     }
     // subtitles are fetched separately (`transcode_subs`) so they never hold up the start of playback
-    let done = Converted { playlist: format!("{name}/index.m3u8"), subs: Vec::new() };
+    let done = Converted { playlist: format!("{name}/master.m3u8"), subs: Vec::new() };
     // written now so a later open can reuse it; the playlist only counts as finished once ffmpeg ends it
     if let Ok(json) = serde_json::to_vec(&done) {
         let _ = std::fs::write(out.join("subs.json"), json);
@@ -341,6 +398,31 @@ mod tests {
         assert_eq!(stream_lang("  Stream #0:4: Subtitle: subrip"), "");
         let codec = line.split("Subtitle: ").nth(1).unwrap().split([' ', ',', '(']).next().unwrap();
         assert_eq!(sub_format(codec), Some(("ass", "copy", "ass")));
+    }
+
+    #[test]
+    fn every_audio_track_gets_a_grouped_variant() {
+        let audios = vec![("ac3".to_string(), "eng".to_string()), ("ac3".to_string(), "jp n".to_string()), ("aac".to_string(), String::new())];
+        assert_eq!(
+            var_stream_map(&audios),
+            "v:0,agroup:aud,name:video a:0,agroup:aud,name:a0,language:eng,default:yes a:1,agroup:aud,name:a1,language:jpn a:2,agroup:aud,name:a2"
+        );
+        assert_eq!(var_stream_map(&[]), "v:0,name:video");
+    }
+
+    #[test]
+    fn master_playlist_lists_its_variants() {
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"g\",URI=\"a0/index.m3u8\"\n#EXT-X-STREAM-INF:AUDIO=\"g\"\nvideo/index.m3u8\n";
+        assert_eq!(variant_files(master), vec!["a0/index.m3u8".to_string(), "video/index.m3u8".to_string()]);
+        assert!(variant_files("#EXTM3U\n").is_empty());
+    }
+
+    #[test]
+    fn audio_streams_are_read_in_order() {
+        let line = "  Stream #0:2(jpn): Audio: ac3, 44100 Hz, mono";
+        assert_eq!(stream_lang(line), "jpn");
+        let codec = line.split("Audio: ").nth(1).unwrap().split([' ', ',', '(']).next().unwrap();
+        assert_eq!(codec, "ac3");
     }
 
     #[test]

@@ -55,7 +55,7 @@ export interface Match { id: number; matched: number; traits: string[]; because:
 /** How much you'd like each show, as a match percentage (0 when it can't be worked out). */
 export const matchFor = (userId: number, ids: number[]) => invoke<Match[]>('match_for', { userId, ids })
 export const rateMedia = (mediaId: number, score: number) => invoke<void>('rate_media', { mediaId, score })
-export interface Viewer { id: number; name: string; avatar: string | null; score_format?: string }
+export interface Viewer { id: number; name: string; avatar: string | null; score_format?: string; partial?: boolean }
 export interface ListEntry { media: Media; status: string; progress: number; total: number | null; updated?: number; /** 0 to 100, 0 when unrated */ score?: number }
 
 export interface Entry { title: string; url: string; image: string | null }
@@ -93,6 +93,7 @@ export interface Download {
 export const search = (query: string, kind: Kind) => invoke<Media[]>('search', { query, kind })
 export const trending = (kind: Kind) => invoke<Media[]>('trending', { kind })
 export const mediaDetail = (id: number) => invoke<MediaDetail>('media_detail', { id })
+export const mediaTipData = (id: number) => invoke<MediaDetail>('media_tip', { id })
 export const sessionCheck = () => invoke<Viewer | null>('session')
 export const login = () => invoke<Viewer>('login')
 export const logout = () => invoke<void>('logout')

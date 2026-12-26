@@ -28,6 +28,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import net.dongliu.apk.parser.ApkFile
 import java.io.File
+import java.security.MessageDigest
 import java.net.InetSocketAddress
 import java.net.URLClassLoader
 import java.util.concurrent.ConcurrentHashMap
@@ -239,6 +240,17 @@ private fun call(body: JsonElement): JsonElement {
     }
 }
 
+/**
+ * Every request must carry the launch token the app passed in KOMA_HOST_TOKEN (header X-Koma-Token).
+ * Other programs on the machine, and web pages (which can't send this header cross-origin), are refused.
+ */
+private val hostToken: ByteArray = (System.getenv("KOMA_HOST_TOKEN") ?: error("KOMA_HOST_TOKEN is not set")).toByteArray()
+
+private fun authorized(ex: HttpExchange): Boolean {
+    val sent = ex.requestHeaders.getFirst("X-Koma-Token")?.toByteArray() ?: return false
+    return MessageDigest.isEqual(sent, hostToken)
+}
+
 private fun reply(ex: HttpExchange, code: Int, body: JsonElement) {
     val bytes = body.toString().toByteArray()
     ex.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
@@ -250,9 +262,17 @@ fun main(args: Array<String>) {
     val port = System.getProperty("koma.host.port")?.toInt() ?: error("koma.host.port is not set")
     val server = HttpServer.create(InetSocketAddress("127.0.0.1", port), 0)
     server.executor = Executors.newFixedThreadPool(8)
-    server.createContext("/ping") { reply(it, 200, JsonPrimitive("ok")) }
+    server.createContext("/ping") { ex ->
+        if (!authorized(ex)) reply(ex, 401, buildJsonObject { put("error", "not authorized") })
+        else reply(ex, 200, JsonPrimitive("ok"))
+    }
     for (path in listOf("/load", "/call", "/prefs", "/setpref")) {
         server.createContext(path) { ex ->
+            if (!authorized(ex)) {
+                ex.requestBody.close()
+                reply(ex, 401, buildJsonObject { put("error", "not authorized") })
+                return@createContext
+            }
             try {
                 val body = Json.parseToJsonElement(ex.requestBody.readBytes().decodeToString())
                 val out = when (path) {

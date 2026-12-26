@@ -11,6 +11,7 @@
   import { statusBadge } from './cardinfo.svelte'
   import { toast } from './toast.svelte'
   import { isHidden } from './hidden.svelte'
+  import { recoPrefs, hideShelf, muteGenre, isMutedGenre } from './recoprefs.svelte'
 
   let next = $state<api.Rec[]>([])
   let shelves = $state<api.Shelf[]>([])
@@ -32,7 +33,9 @@
 
   // today's pick is stable, and "Another" walks down the shortlist
   const day = Math.floor(Date.now() / 86_400_000)
-  const shortlist = $derived(next.filter((r) => !isHidden('anime', r.item.id)).slice(0, 5))
+  const usable = (r: api.Rec) => !isHidden('anime', r.item.id) && !isMutedGenre(r.item.genres)
+  const shortlist = $derived(next.filter(usable).slice(0, 5))
+  const visibleShelves = $derived(shelves.filter((s) => !recoPrefs.shelves.some((h) => h.id === s.id)))
   const feature = $derived(shortlist.length ? shortlist[(day + pick) % shortlist.length] : null)
 
   async function load(refresh = false) {
@@ -75,6 +78,8 @@
   }
   const listed = (r: api.Rec) => entryFor(r.item.id, 'anime')
   const hide = (r: api.Rec) => ({ label: 'Not interested', run: () => dismiss(r) })
+  const genreMutes = (r: api.Rec) => r.item.genres.slice(0, 2).map((g) => ({ label: `Mute ${g}`, run: () => { muteGenre(g); toast(`Won’t suggest ${g} picks. You can undo this in Settings.`, 'info', 6000) } }))
+  const hideShelfNow = (sh: api.Shelf) => { hideShelf(sh.id, sh.title); toast(`Hid “${sh.title}”. Show it again in Settings.`, 'info', 6000) }
   const why = (r: api.Rec) => ({
     label: 'Why am I seeing this?',
     run: () => toast((r.why ?? []).filter((w) => w[0] !== 'daily shuffle').sort((a, b) => Math.abs(b[1]) - Math.abs(a[1])).slice(0, 4).map(([k, v]) => `${k} ${v >= 0 ? '+' : ''}${v.toFixed(2)}`).join(' · ') || reason(r), 'info', 7000),
@@ -123,15 +128,18 @@
     <section class="new"><h2 class="sec legend">Start something new</h2><div class="skeleton" style="height: 220px"></div></section>
   {/if}
 
-  {#if shelves.length}
-    {#each shelves as sh (sh.id)}
-      {@const items = sh.items.filter((x) => !listed(x) && !isHidden('anime', x.item.id))}
+  {#if visibleShelves.length}
+    {#each visibleShelves as sh (sh.id)}
+      {@const items = sh.items.filter((x) => !listed(x) && !isHidden('anime', x.item.id) && !isMutedGenre(x.item.genres))}
       {#if items.length >= 3}
       <section>
-        <h2 class="sec legend">{sh.title}</h2>
+        <div class="head">
+          <h2 class="sec legend">{sh.title}</h2>
+          <button class="btn ghost" onclick={() => hideShelfNow(sh)}>Hide this shelf</button>
+        </div>
         <div class="shelf">
           {#each items as r (r.item.id)}
-            <Label title={r.item.title} image={r.item.cover} caption="{r.matched}% match · {r.traits.slice(0, 2).join(', ')}" score={r.item.avg} onopen={() => open(r.item.id)} onplay={() => play(r)} mid={r.item.id} extra={[hide(r), why(r)]} badge={badge(r)} tip={tip(r)} />
+            <Label title={r.item.title} image={r.item.cover} caption="{r.matched}% match · {r.traits.slice(0, 2).join(', ')}" score={r.item.avg} onopen={() => open(r.item.id)} onplay={() => play(r)} mid={r.item.id} extra={[hide(r), why(r), ...genreMutes(r)]} badge={badge(r)} tip={tip(r)} />
           {/each}
         </div>
       </section>
@@ -151,6 +159,8 @@
 <style>
   .sec { font-size: 1.35rem; font-weight: 800; letter-spacing: -0.01em; margin-bottom: var(--s3); font-family: var(--font-ui); text-transform: none; }
   .new { margin-bottom: var(--s5); }
+  .head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); }
+  .head .sec { margin-bottom: var(--s3); }
   .card { display: flex; gap: var(--s5); padding: var(--s4); align-items: center; }
   .card img { width: 150px; aspect-ratio: 2 / 3; object-fit: cover; border-radius: var(--radius); box-shadow: 0 14px 36px oklch(0 0 0 / 0.5); flex: none; }
   .body { display: grid; gap: var(--s2); min-width: 0; }

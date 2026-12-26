@@ -26,6 +26,10 @@ pub const JAR_URL: &str = "https://github.com/Suwayomi/Suwayomi-Server/releases/
 pub const JAR_SHA256: &str = "dd05d523cc785b7acf90c9feac0bc84c53d5fb3af5ab2a33653646e2076e5217";
 #[cfg(windows)]
 const PY_URL: &str = "https://www.python.org/ftp/python/3.13.5/python-3.13.5-embed-amd64.zip";
+/// SHA-256 of PY_URL, from python.org's SPDX file for that archive (python-3.13.5-embed-amd64.zip.spdx.json),
+/// and matched against a download of the archive.
+#[cfg(windows)]
+const PY_SHA256: &str = "7d2650fd9d1b9d002d4a315d5f354247fd6a44f30517c7ef577b08f57a0fb6d9";
 const JRE_API: &str = if cfg!(windows) {
     "https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture=x64&image_type=jre&os=windows&vendor=eclipse"
 } else if cfg!(target_arch = "aarch64") {
@@ -47,6 +51,10 @@ struct Running {
     child: Option<Child>,
     port: u16,
     host_port: u16,
+    /// Token the anime host requires on every call. New for each launch of the host.
+    host_token: String,
+    /// Password the manga engine (Suwayomi) requires, sent as basic auth. New for each launch.
+    manga_password: String,
     /// Anime extensions (package names) loaded into the running host.
     loaded: std::collections::HashSet<String>,
 }
@@ -110,6 +118,89 @@ fn clean_error(msg: &str) -> String {
         format!("{head} ({cause})")
     };
     s.chars().take(300).collect()
+}
+
+const MANGA_USER: &str = "koma";
+
+/// Address prefix the app uses for manga-engine images. It has no port or password, so it is the same on
+/// every launch and can be stored in the image cache key and in downloads.
+pub const ENGINE_PREFIX: &str = "koma-engine:";
+
+pub fn is_engine_url(u: &str) -> bool {
+    u.starts_with(ENGINE_PREFIX)
+}
+
+static SHARED: std::sync::OnceLock<Arc<Engine>> = std::sync::OnceLock::new();
+
+/// Makes the engine available to the image and download fetchers, which get their requests by URL
+/// and can't reach the app's state directly. Called once at startup.
+pub fn share(engine: Arc<Engine>) {
+    let _ = SHARED.set(engine);
+}
+
+/// Fetches an engine image by its engine address (see `engine_url`), with the engine's credentials.
+pub async fn engine_image(url: &str) -> Result<reqwest::Response, String> {
+    SHARED
+        .get()
+        .ok_or("the extension engine isn't set up")?
+        .get_image(url)
+        .await
+}
+
+/// Only covers and pages. Anything else on the engine's API, including encoded ways of climbing out of
+/// these paths, is refused: sources choose these addresses and they are fetched with the password.
+fn is_image_path(rel: &str) -> bool {
+    let path = rel.split(['?', '#']).next().unwrap_or("");
+    path.starts_with("/api/v1/manga/")
+        && !path.contains("..")
+        && !path.contains(['%', '\\'])
+        && !path.chars().any(char::is_control)
+        && (path.ends_with("/thumbnail") || path.contains("/page/"))
+}
+
+/// The app-facing address for an engine path such as `/api/v1/manga/1/thumbnail`.
+pub fn engine_url(p: &str) -> String {
+    if p.starts_with("http") {
+        p.to_owned()
+    } else if p.starts_with('/') {
+        format!("{ENGINE_PREFIX}{p}")
+    } else {
+        format!("{ENGINE_PREFIX}/{p}")
+    }
+}
+
+/// Writes a file only this user can read.
+fn write_private(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| format!("couldn't write the engine settings: {e}"))
+}
+
+/// 32 random bytes from the operating system, as hex. Used as the anime host's per-launch token.
+fn random_token() -> Result<String, String> {
+    let mut b = [0u8; 32];
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+        // SAFETY: the buffer is 32 bytes and lives for the call; a null algorithm handle selects the system RNG.
+        let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), b.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        if status != 0 {
+            return Err("couldn't read random bytes".into());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut b))
+            .map_err(|e| format!("couldn't read random bytes: {e}"))?;
+    }
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 fn free_port() -> Result<u16, String> {
@@ -240,6 +331,8 @@ impl Engine {
         }
         let port = free_port()?;
         let host_port = free_port()?;
+        let host_token = random_token()?;
+        let manga_password = random_token()?;
         std::fs::create_dir_all(self.data()).map_err(|e| e.to_string())?;
         // the host jar is only written while nothing has it open
         let host_jar = self.tools().join("koma-anime.jar");
@@ -256,7 +349,10 @@ impl Engine {
         let log = std::fs::File::create(self.dir.join("engine.log")).map_err(|e| e.to_string())?;
         let log2 = log.try_clone().map_err(|e| e.to_string())?;
         let p = |k: &str, v: &str| format!("-Dsuwayomi.tachidesk.config.server.{k}={v}");
+        let secrets = self.dir.join("java.args");
+        write_private(&secrets, &p("authPassword", &manga_password))?;
         let child = cmd(&java)
+            .arg(format!("@{}", secrets.display()))
             .args([
                 "-Xmx768m",
                 "-XX:+UnlockDiagnosticVMOptions",
@@ -264,6 +360,8 @@ impl Engine {
                 "--enable-native-access=ALL-UNNAMED",
             ])
             .arg(format!("-Dkoma.host.port={host_port}"))
+            // the token goes in the environment, which other users' processes can't read, not in the command line
+            .env("KOMA_HOST_TOKEN", &host_token)
             .args([
                 p("rootDir", &self.data().display().to_string()),
                 p("ip", "127.0.0.1"),
@@ -273,6 +371,9 @@ impl Engine {
                 p("initialOpenInBrowserEnabled", "false"),
                 p("kcefEnabled", "false"),
                 p("flareSolverrEnabled", "false"),
+                // the manga engine requires a password on every request; it comes from the argument file above
+                p("authMode", "BASIC_AUTH"),
+                p("authUsername", MANGA_USER),
             ])
             .arg("-cp")
             .arg(cp)
@@ -286,6 +387,8 @@ impl Engine {
         st.child = Some(child);
         st.port = port;
         st.host_port = host_port;
+        st.host_token = host_token;
+        st.manga_password = manga_password.clone();
         st.loaded.clear();
         drop(st);
         let up = format!("http://127.0.0.1:{port}/api/graphql");
@@ -293,11 +396,14 @@ impl Engine {
             if self
                 .http
                 .post(&up)
+                .basic_auth(MANGA_USER, Some(&manga_password))
                 .json(&json!({"query":"{__typename}"}))
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success())
             {
+                // Java has read it by now; no reason to leave the password on disk
+                let _ = std::fs::remove_file(&secrets);
                 net::set_engine_port(port);
                 return Ok(port);
             }
@@ -382,15 +488,43 @@ impl Engine {
         }
     }
 
-    pub async fn base(&self) -> Result<String, String> {
-        Ok(format!("http://127.0.0.1:{}", self.ensure_running().await?))
+    /// The manga engine's address and the password it requires. The password is only ever sent as a request
+    /// header, never put in an address, so error text and the webview never see it.
+    async fn endpoint(&self) -> Result<(String, String), String> {
+        let port = self.ensure_running().await?;
+        let pw = self.state.lock().await.manga_password.clone();
+        Ok((format!("http://127.0.0.1:{port}"), pw))
+    }
+
+    /// Fetches an image the app was given as an engine address (see `engine_url`). Only the engine's own
+    /// API paths are reachable, and redirects aren't followed, so the password goes to the engine and nowhere else.
+    pub async fn get_image(&self, url: &str) -> Result<reqwest::Response, String> {
+        let rel = url
+            .strip_prefix(ENGINE_PREFIX)
+            .filter(|r| is_image_path(r))
+            .ok_or("not an extension engine image")?;
+        let (base, pw) = self.endpoint().await?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            // the engine is on this machine: a system proxy must not see the request or its password
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        client
+            .get(format!("{base}{rel}"))
+            .basic_auth(MANGA_USER, Some(pw))
+            .send()
+            .await
+            .map_err(|e| format!("extension engine image: {e}"))
     }
 
     pub async fn gql(&self, query: &str, vars: Value) -> Result<Value, String> {
-        let base = self.base().await?;
+        let (base, pw) = self.endpoint().await?;
         let v: Value = self
             .http
             .post(format!("{base}/api/graphql"))
+            .basic_auth(MANGA_USER, Some(pw))
             .json(&json!({ "query": query, "variables": vars }))
             .send()
             .await
@@ -569,7 +703,7 @@ impl Engine {
         #[cfg(windows)]
         if st.python.is_none() {
             let zip = tmp.join("python.zip");
-            self.download(app, "Python", PY_URL, &zip, None, MAX_PYTHON).await?;
+            self.download(app, "Python", PY_URL, &zip, Some(PY_SHA256), MAX_PYTHON).await?;
             let _ = std::fs::remove_dir_all(self.pyroot());
             Self::unzip(&zip, &self.pyroot(), false)?;
             let _ = std::fs::remove_file(&zip);
@@ -704,7 +838,7 @@ impl Engine {
             let _ = std::fs::remove_file(&apk);
             return Err("that extension file is too large".into());
         }
-        let base = self.base().await?;
+        let (base, pw) = self.endpoint().await?;
         let _ = self.uninstall(pkg).await;
         let bytes = std::fs::read(&apk).map_err(|e| e.to_string())?;
         let form = reqwest::multipart::Form::new().part(
@@ -713,6 +847,7 @@ impl Engine {
         );
         self.http
             .post(format!("{base}/api/v1/extension/install"))
+            .basic_auth(MANGA_USER, Some(pw))
             .multipart(form)
             .send()
             .await
@@ -766,10 +901,14 @@ impl Engine {
 
     async fn host_post(&self, path: &str, body: Value) -> Result<Value, String> {
         self.ensure_running().await?;
-        let port = self.state.lock().await.host_port;
+        let (port, token) = {
+            let st = self.state.lock().await;
+            (st.host_port, st.host_token.clone())
+        };
         let r = self
             .http
             .post(format!("http://127.0.0.1:{port}{path}"))
+            .header("X-Koma-Token", token)
             .json(&body)
             .send()
             .await
@@ -912,16 +1051,8 @@ impl ApkSource {
             .unwrap_or_default())
     }
 
-    fn abs(base: &str, p: &str) -> String {
-        if p.starts_with('/') {
-            format!("{base}{p}")
-        } else {
-            p.to_string()
-        }
-    }
 
     async fn list(&self, kind: &str, page: u32, query: Option<&str>) -> SourceResult<EntryPage> {
-        let base = self.engine.base().await.map_err(SourceError::Other)?;
         let d = self
       .engine
       .gql(
@@ -942,7 +1073,7 @@ impl ApkSource {
                             image: m["thumbnailUrl"]
                                 .as_str()
                                 .filter(|s| !s.is_empty())
-                                .map(|s| Self::abs(&base, s)),
+                                .map(engine_url),
                         })
                     })
                     .collect()
@@ -982,7 +1113,6 @@ impl Source for ApkSource {
 
     async fn detail(&self, url: &str) -> SourceResult<Detail> {
         let id = id_of(url, "m:")?;
-        let base = self.engine.base().await.map_err(SourceError::Other)?;
         let m = self
       .engine
       .gql("mutation($i:Int!){fetchManga(input:{id:$i}){manga{title author artist description genre status thumbnailUrl}}}", json!({"i": id}))
@@ -1028,7 +1158,7 @@ impl Source for ApkSource {
             image: m["thumbnailUrl"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .map(|s| Self::abs(&base, s)),
+                .map(engine_url),
             description: m["description"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -1126,7 +1256,6 @@ impl Source for ApkSource {
 
     async fn pages(&self, url: &str) -> SourceResult<Vec<PageImage>> {
         let id = id_of(url, "c:")?;
-        let base = self.engine.base().await.map_err(SourceError::Other)?;
         let d = self
             .engine
             .gql(
@@ -1141,7 +1270,7 @@ impl Source for ApkSource {
                 a.iter()
                     .filter_map(Value::as_str)
                     .map(|p| PageImage {
-                        url: Self::abs(&base, p),
+                        url: engine_url(p),
                         headers: vec![],
                     })
                     .collect()
@@ -1422,5 +1551,50 @@ mod tests {
         assert_eq!(id_of("m:12", "m:").unwrap(), 12);
         assert!(id_of("c:12", "m:").is_err());
         assert!(id_of("/some/url", "m:").is_err());
+    }
+}
+
+#[cfg(test)]
+mod engine_image_tests {
+    use super::*;
+
+    #[test]
+    fn engine_addresses_carry_no_port_or_password() {
+        assert_eq!(engine_url("/api/v1/manga/1/thumbnail"), "koma-engine:/api/v1/manga/1/thumbnail");
+        assert_eq!(engine_url("api/v1/x"), "koma-engine:/api/v1/x");
+        assert_eq!(engine_url("https://cdn.example/a.jpg"), "https://cdn.example/a.jpg");
+        assert!(is_engine_url(&engine_url("/api/v1/x")));
+        // only the engine's own prefix counts, not any loopback address
+        assert!(!is_engine_url("http://127.0.0.1:4000/api/v1/x"));
+    }
+
+    #[tokio::test]
+    async fn only_engine_api_paths_are_fetched() {
+        let e = Engine::new(std::env::temp_dir());
+        for bad in ["koma-engine:/etc/passwd", "koma-engine:/api/../secret", "koma-engine:/api/v1/manga/%2e%2e/thumbnail", "koma-engine:/api/v1/extension/install/x", "http://127.0.0.1:1/api/v1/x"] {
+            assert!(e.get_image(bad).await.is_err(), "{bad} should be refused");
+        }
+    }
+
+    /// Needs a real manga engine: point KOMA_TEST_ENGINE_DIR at a folder holding Suwayomi-Server.jar and run
+    /// `cargo test -p koma-engine -- --ignored`. Uses a scratch data folder, never the app's.
+    #[tokio::test]
+    #[ignore]
+    async fn live_engine_images_are_authenticated() {
+        let dir = std::path::PathBuf::from(std::env::var("KOMA_TEST_ENGINE_DIR").expect("set KOMA_TEST_ENGINE_DIR"));
+        let e = Engine::new(dir);
+        e.gql("{ aboutServer { name } }", json!({})).await.expect("the engine accepts the app's credentials");
+        let port = e.state.lock().await.port;
+        let bare = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/api/graphql"))
+            .json(&json!({ "query": "{ aboutServer { name } }" }))
+            .send()
+            .await
+            .expect("engine reachable")
+            .text()
+            .await
+            .unwrap_or_default();
+        assert!(!bare.contains("\"data\""), "without credentials the engine refuses: {bare}");
+        e.stop().await;
     }
 }

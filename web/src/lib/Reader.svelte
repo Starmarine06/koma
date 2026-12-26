@@ -76,8 +76,7 @@
     const have = entryFor(ctx.media.id, ctx.media.kind)?.progress ?? 0
     if (number > have) {
       try {
-        await setProgress(ctx.media, number, ctx.total)
-        toast(`Chapter ${number} marked read on AniList`, 'ok')
+        if (await setProgress(ctx.media, number, ctx.total)) toast(`Chapter ${number} marked read on AniList`, 'ok')
       } catch (e) { toast('Couldn’t sync progress: ' + errText(e), 'error') }
     }
   }

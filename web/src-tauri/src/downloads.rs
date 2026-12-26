@@ -246,15 +246,19 @@ async fn get_images(
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        koma_ext::net::check_url_app(&p.url, koma_ext::net::NetPolicy::app())?;
-        let mut req = http.get(&p.url);
-        for (k, v) in &p.headers {
-            req = req.header(k, v);
-        }
-        let bytes = req
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
+        // a manga-engine page comes as an engine address and is fetched with the engine's credentials
+        let sent = if koma_engine::engine::is_engine_url(&p.url) {
+            koma_engine::engine::engine_image(&p.url).await?
+        } else {
+            koma_ext::net::check_url_app(&p.url, koma_ext::net::NetPolicy::app())?;
+            let mut req = http.get(&p.url);
+            for (k, v) in &p.headers {
+                req = req.header(k, v);
+            }
+            req.send().await.map_err(|e| e.to_string())?
+        };
+        let bytes = sent
+            .error_for_status()
             .map_err(|e| e.to_string())?
             .bytes()
             .await

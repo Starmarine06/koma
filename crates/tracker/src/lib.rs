@@ -170,6 +170,9 @@ const SEARCH_Q: &str = "query($q:String,$type:MediaType){Page(perPage:30){media(
 const TRENDING_Q: &str = "query($type:MediaType){Page(perPage:30){media(type:$type,sort:TRENDING_DESC){id title{romaji english} coverImage{large}}}}";
 const DETAIL_Q: &str = "query($id:Int){Media(id:$id){id type title{romaji english native} synonyms coverImage{large} bannerImage description(asHtml:false) episodes chapters duration format averageScore popularity favourites genres status idMal season seasonYear nextAiringEpisode{episode airingAt} studios(isMain:true){nodes{name}} allStudios:studios{edges{isMain node{id name isAnimationStudio}}} source startDate{year month day} endDate{year month day} characters(sort:[ROLE,RELEVANCE],perPage:12){edges{role node{id name{full} image{medium}} voiceActors(language:JAPANESE){id name{full} image{medium}}}} staff(sort:RELEVANCE,perPage:18){edges{role node{id name{full} image{medium}}}} tags{name rank isMediaSpoiler} trailer{id site} relations{edges{relationType node{id type format title{romaji english} coverImage{large}}}} recommendations(sort:RATING_DESC,perPage:12){nodes{mediaRecommendation{id type title{romaji english} coverImage{large}}}}}}";
 
+/// Just what the hover card shows, so resting the pointer on a card doesn't pull cast, staff and relations.
+const TIP_Q: &str = "query($id:Int){Media(id:$id){id type title{romaji english} coverImage{large} description(asHtml:false) episodes chapters duration format averageScore genres status season seasonYear nextAiringEpisode{episode airingAt} studios(isMain:true){nodes{name}}}}";
+
 /// AniList allows only so many requests a minute, and says how long to wait when that is used up.
 /// Waits that out and asks again, and retries a dropped connection or a server error, so a busy moment
 /// (startup, mostly) or a flaky connection is a short delay and not an error. Three attempts in all.
@@ -413,6 +416,9 @@ pub struct Viewer {
     /// How the account scores: POINT_100, POINT_10_DECIMAL, POINT_10, POINT_5 or POINT_3.
     #[serde(default = "default_score_format")]
     pub score_format: String,
+    /// Built from the saved token alone because AniList couldn't be reached: the name and settings are not known yet.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 fn default_score_format() -> String {
@@ -445,6 +451,7 @@ const SAVE_Q: &str = "mutation($id:Int,$p:Int,$s:MediaListStatus){SaveMediaListE
 pub fn parse_viewer(body: &Value) -> Result<Viewer, TrackerError> {
     let v = body.pointer("/data/Viewer").ok_or(TrackerError::Shape)?;
     Ok(Viewer {
+        partial: false,
         id: v
             .get("id")
             .and_then(Value::as_u64)
@@ -737,6 +744,11 @@ impl AniList {
             facts,
             works,
         })
+    }
+
+    /// A light `detail`: the other fields are left empty.
+    pub async fn tip(&self, id: u64) -> Result<MediaDetail, TrackerError> {
+        parse_detail(&self.post(TIP_Q, json!({ "id": id })).await?)
     }
 
     pub async fn detail(&self, id: u64) -> Result<MediaDetail, TrackerError> {

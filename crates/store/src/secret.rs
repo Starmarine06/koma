@@ -1,11 +1,43 @@
 //! The tracker sign-in token, kept out of plain text on disk. On Windows the token is protected with DPAPI,
-//! which only the signed-in Windows user can decrypt. Elsewhere it is stored in the same encoded form but is
-//! not encrypted (no keyring dependency is available there yet).
+//! which only the signed-in Windows user can decrypt. On Linux it goes into the desktop keyring (Secret
+//! Service); where there is none, it is stored in the same encoded form but is not encrypted.
 use crate::{Result, Store};
 
 /// Marks a stored token as the protected form. A value without it is a plaintext token from an older version.
 const PREFIX: &str = "v1:";
 const KEY: &str = "token";
+/// The stored value when the token itself lives in the desktop keyring.
+const IN_KEYRING: &str = "keyring";
+
+/// Tests never touch the real keyring.
+#[cfg(all(target_os = "linux", not(test)))]
+mod ring {
+    fn run<T: Send + 'static>(f: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static) -> Option<T> {
+        // on its own thread: the D-Bus client blocks, which an async runtime thread must not do
+        std::thread::spawn(move || keyring::Entry::new("app.koma", "anilist").and_then(f).ok()).join().ok().flatten()
+    }
+    pub fn set(token: &str) -> bool {
+        let t = token.to_owned();
+        run(move |e| e.set_password(&t)).is_some()
+    }
+    pub fn get() -> Option<String> {
+        run(|e| e.get_password())
+    }
+    pub fn delete() {
+        run(|e| e.delete_credential());
+    }
+}
+
+#[cfg(not(all(target_os = "linux", not(test))))]
+mod ring {
+    pub fn set(_token: &str) -> bool {
+        false
+    }
+    pub fn get() -> Option<String> {
+        None
+    }
+    pub fn delete() {}
+}
 
 #[cfg(windows)]
 fn seal(plain: &[u8]) -> Option<Vec<u8>> {
@@ -82,23 +114,32 @@ impl Store {
     /// and still returned, so an upgrade never signs anyone out.
     pub fn load_token(&self) -> Option<String> {
         let raw = self.get(KEY).ok().flatten()?;
-        if raw.starts_with(PREFIX) {
-            return decode(&raw);
+        if raw == IN_KEYRING {
+            return ring::get();
         }
-        if let Some(sealed) = encode(&raw) {
+        let token = if raw.starts_with(PREFIX) { decode(&raw)? } else { raw.clone() };
+        if ring::set(&token) {
+            let _ = self.set(KEY, IN_KEYRING);
+        } else if !raw.starts_with(PREFIX)
+            && let Some(sealed) = encode(&token)
+        {
             let _ = self.set(KEY, &sealed);
         }
-        Some(raw)
+        Some(token)
     }
 
     /// Saves the token in protected form, or removes it when `token` is `None`.
     pub fn save_token(&self, token: Option<&str>) -> Result<()> {
         match token {
+            Some(t) if ring::set(t) => self.set(KEY, IN_KEYRING),
             Some(t) => match encode(t) {
                 Some(sealed) => self.set(KEY, &sealed),
                 None => Err(rusqlite::Error::InvalidQuery),
             },
-            None => self.remove(KEY),
+            None => {
+                ring::delete();
+                self.remove(KEY)
+            }
         }
     }
 }

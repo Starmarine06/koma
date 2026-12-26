@@ -2,6 +2,8 @@
   import { SUB_LANGS } from './subs'
   import PlayerStyle from './PlayerStyle.svelte'
   import KeysSettings from './KeysSettings.svelte'
+  import { gamepad, setGamepad } from './gamepad.svelte'
+  import { recoPrefs, showShelf, unmuteGenre } from './recoprefs.svelte'
   import { behavior, setCardClick, setSwipeBack, setReco, cards, saveCards, resetCards, FACTS, type Fact } from './behavior.svelte'
   import { hidden, unhideTitle } from './hidden.svelte'
   import { askConfirm } from './confirm.svelte'
@@ -18,11 +20,50 @@
   import SourceSettings from './SourceSettings.svelte'
   import { playerPrefs, savePlayerPrefs } from './playerstate.svelte'
 
-  type Tab = 'look' | 'player' | 'keys' | 'accounts' | 'sources' | 'content' | 'playback' | 'storage' | 'about'
+  type Tab = 'look' | 'player' | 'keys' | 'accounts' | 'sources' | 'content' | 'cards' | 'playback' | 'storage' | 'about'
   const tabs: [Tab, string][] = [
-    ['look', 'Appearance'], ['player', 'Player'], ['keys', 'Shortcuts'], ['accounts', 'Accounts'], ['sources', 'Sources'], ['content', 'Content'], ['playback', 'Playback'], ['storage', 'Storage'], ['about', 'About'],
+    ['look', 'Appearance'], ['player', 'Player'], ['keys', 'Shortcuts'], ['accounts', 'Accounts'], ['sources', 'Sources'], ['content', 'Content'], ['cards', 'Cards'], ['playback', 'Playback'], ['storage', 'Storage'], ['about', 'About'],
   ]
   let tab = $state<Tab>('look')
+
+  // Settings search: a static index of what each tab holds. Picking a result opens its tab.
+  let query = $state('')
+  const SEARCH: { tab: Tab; label: string; words: string }[] = [
+    { tab: 'look', label: 'Theme', words: 'dark light colour color mode' },
+    { tab: 'look', label: 'Accent colour', words: 'accent swatch colour' },
+    { tab: 'look', label: 'Layout and sidebar', words: 'sidebar density size compact' },
+    { tab: 'player', label: 'Player look', words: 'subtitles colour font style' },
+    { tab: 'keys', label: 'Keyboard shortcuts', words: 'keys bind rebind keyboard' },
+    { tab: 'keys', label: 'Game controller', words: 'gamepad controller pad joystick' },
+    { tab: 'accounts', label: 'AniList account', words: 'sign in login anilist' },
+    { tab: 'sources', label: 'Sources and repos', words: 'extensions repo source install' },
+    { tab: 'content', label: 'Home recommendations', words: 'recommendations reco shelf home' },
+    { tab: 'content', label: 'Hidden shelves', words: 'hide shelf show again' },
+    { tab: 'content', label: 'Muted genres', words: 'mute genre unmute recommendations' },
+    { tab: 'content', label: 'Hidden titles', words: 'hide unhide browse discover' },
+    { tab: 'cards', label: 'Clicking a poster', words: 'click poster open play' },
+    { tab: 'cards', label: 'Status tags', words: 'badge airing finished upcoming' },
+    { tab: 'cards', label: 'Hover details', words: 'hover delay facts tooltip' },
+    { tab: 'cards', label: 'Right-click menu', words: 'list menu copy link' },
+    { tab: 'playback', label: 'Open in mpv', words: 'mpv external player path' },
+    { tab: 'playback', label: 'Subtitles', words: 'subtitles language sub downloads' },
+    { tab: 'playback', label: 'Quality and version', words: 'quality 1080 720 dub sub version' },
+    { tab: 'playback', label: 'Skip openings and endings', words: 'skip intro outro opening ending' },
+    { tab: 'playback', label: 'Next episode and score', words: 'autoplay next score ask' },
+    { tab: 'playback', label: 'Touchpad swipe', words: 'swipe touchpad back forward navigation' },
+    { tab: 'storage', label: 'Downloads folder', words: 'download folder storage disk' },
+    { tab: 'storage', label: 'App data', words: 'data reset clear storage' },
+    { tab: 'about', label: 'About Koma', words: 'version update info' },
+  ]
+  const tabName = (id: Tab) => tabs.find(([t]) => t === id)?.[1] ?? ''
+  const hits = $derived.by(() => {
+    const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (!words.length) return []
+    return SEARCH.filter((s) => {
+      const hay = `${s.label} ${s.words} ${tabName(s.tab)}`.toLowerCase()
+      return words.every((w) => hay.includes(w))
+    })
+  })
 
   let themePaste = $state(false)
   let themeText = $state('')
@@ -182,12 +223,30 @@
 
 <div class="page">
   <div class="page-head"><h1>Settings</h1></div>
+  <div class="search">
+    <input class="field" type="search" placeholder="Search settings" aria-label="Search settings" bind:value={query} />
+  </div>
+  {#if query.trim()}
+    {#if hits.length}
+      <ul class="ext" aria-label="Matching settings">
+        {#each hits as m (m.label)}
+          <li>
+            <button class="btn ghost" onclick={() => { tab = m.tab; query = '' }}>{m.label}</button>
+            <small class="dim">{tabName(m.tab)}</small>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="dim">Nothing matches “{query.trim()}”. Try a shorter word, or pick a tab above.</p>
+    {/if}
+  {/if}
   <div class="tabs seg" role="group" aria-label="Settings sections">
     {#each tabs as [id, label]}
       <button aria-pressed={tab === id} class:on={tab === id} onclick={() => (tab = id)}>{label}</button>
     {/each}
   </div>
 
+  {#if !query.trim()}
   {#if tab === 'look'}
     <div class="two">
       <div class="col">
@@ -276,6 +335,10 @@
   {:else if tab === 'player'}
     <PlayerStyle />
   {:else if tab === 'keys'}
+    <section class="narrow">
+      <label class="row"><span>Use a game controller</span><input type="checkbox" checked={gamepad.on} onchange={(e) => setGamepad(e.currentTarget.checked)} /></label>
+      <p class="dim small">The D-pad or left stick moves between buttons, A picks, B goes back. In the player, A plays or pauses, the bumpers skip and the stick seeks and sets volume. {gamepad.pads ? 'A controller is connected.' : 'Nothing is connected yet. Press a button on the controller to wake it up.'}</p>
+    </section>
     <KeysSettings />
   {:else if tab === 'accounts'}
     <section class="narrow">
@@ -417,6 +480,23 @@
       <h3>Home</h3>
       <label class="row"><span>Show recommendations on Home</span><input type="checkbox" checked={behavior.reco} onchange={(e) => setReco(e.currentTarget.checked)} /></label>
       <p class="dim small">Off, Home shows only what you’re watching and reading, plus trending. Your recommendations stay saved, so turning it back on brings them back.</p>
+      {#if recoPrefs.shelves.length}
+        <h3>Hidden shelves</h3>
+        <ul class="ext">
+          {#each recoPrefs.shelves as s (s.id)}
+            <li><span class="grow"><strong>{s.title}</strong></span><button class="btn" onclick={() => showShelf(s.id)}>Show again</button></li>
+          {/each}
+        </ul>
+      {/if}
+      {#if recoPrefs.genres.length}
+        <h3>Muted genres</h3>
+        <p class="dim small">Recommendations skip titles with these genres. Your own lists are not changed.</p>
+        <ul class="ext">
+          {#each recoPrefs.genres as g (g)}
+            <li><span class="grow"><strong>{g}</strong></span><button class="btn" onclick={() => unmuteGenre(g)}>Unmute</button></li>
+          {/each}
+        </ul>
+      {/if}
       <h3>Hidden titles ({hidden.items.length})</h3>
       {#if hidden.items.length === 0}
         <p class="dim">Nothing hidden. Right-click a poster, or press its ⋯ button, and pick Hide from browsing to keep a title out of Browse, Discover and Home.</p>
@@ -483,14 +563,20 @@
           <option value="95">95% into the last episode</option><option value="100">When the last episode ends</option>
         </select>
       </label>
-      <h3>Cards</h3>
+      <h3>Navigation</h3>
+      <label class="row"><span>Two-finger swipe on a touchpad goes back and forward</span><input type="checkbox" checked={behavior.swipeBack} onchange={(e) => setSwipeBack(e.currentTarget.checked)} /></label>
+      <p class="dim small">Swipe to the right to go back, to the left to go forward. A swipe that starts over a row of posters scrolls the row instead. The mouse back and forward buttons and Esc always work.</p>
+      <p class="dim small">Every keyboard shortcut can be changed under the Shortcuts tab.</p>
+    </section>
+  {:else if tab === 'cards'}
+    <section class="narrow">
       <label class="row"><span>Clicking a poster</span>
         <select class="field" value={behavior.cardClick} onchange={(e) => setCardClick(e.currentTarget.value as 'open' | 'play')}>
           <option value="open">Opens the title page (play with the ▶ button)</option>
           <option value="play">Continues playing straight away</option>
         </select></label>
       <p class="dim small">Either way, the ▶ button that appears on a poster plays it. Titles without a linked source open their page first so one can be found.</p>
-      <h4 class="sub">What cards show</h4>
+      <h3>What cards show</h3>
       <label class="row"><span>Status tag on posters (Airing, Finished, Upcoming)</span><input type="checkbox" bind:checked={cards.badge} onchange={saveCards} /></label>
       <label class="row"><span>Also tag finished shows</span><input type="checkbox" bind:checked={cards.badgeFinished} disabled={!cards.badge} onchange={saveCards} /></label>
       <label class="row"><span>Details card on hover</span><input type="checkbox" bind:checked={cards.hover} onchange={saveCards} /></label>
@@ -506,10 +592,6 @@
       <label class="row"><span>Add to list and copy link in the right-click menu</span><input type="checkbox" bind:checked={cards.listMenu} onchange={saveCards} /></label>
       <p class="dim small">These apply to every card in Koma. Tags and hover details are looked up from AniList as cards come into view.</p>
       <button class="btn ghost" onclick={resetCards}>Reset card options</button>
-      <h3>Navigation</h3>
-      <label class="row"><span>Two-finger swipe on a touchpad goes back and forward</span><input type="checkbox" checked={behavior.swipeBack} onchange={(e) => setSwipeBack(e.currentTarget.checked)} /></label>
-      <p class="dim small">Swipe to the right to go back, to the left to go forward. A swipe that starts over a row of posters scrolls the row instead. The mouse back and forward buttons and Esc always work.</p>
-      <p class="dim small">Every keyboard shortcut can be changed under the Shortcuts tab.</p>
     </section>
   {:else if tab === 'storage'}
     <section class="narrow">
@@ -530,6 +612,7 @@
       <p class="dim small">You choose and install sources yourself and are responsible for what they show. Koma reads from AniList, AniSkip and the sources you add, and nothing else.</p>
     </section>
   {/if}
+  {/if}
 </div>
 
 {#if configuring}
@@ -537,8 +620,8 @@
 {/if}
 
 <style>
+  .search { max-width: 420px; margin-bottom: var(--s4); }
   .tabs { margin-bottom: var(--s5); flex-wrap: wrap; }
-  .sub { font-size: 0.9rem; margin: var(--s4) 0 var(--s2); }
   .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: var(--s2) var(--s4); margin: var(--s2) 0 var(--s3); }
   .chk { display: flex; align-items: center; gap: var(--s2); font-size: 0.88rem; }
   h3 { font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); margin: var(--s5) 0 var(--s3); font-family: var(--font-legend); }

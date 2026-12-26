@@ -280,6 +280,11 @@ async fn media_detail(state: Tracker<'_>, id: u64) -> Result<MediaDetail, String
     state.detail(id).await.map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn media_tip(state: Tracker<'_>, id: u64) -> Result<MediaDetail, String> {
+    state.tip(id).await.map_err(|e| e.to_string())
+}
+
 /// Returns the signed-in user if a saved token still works, otherwise None.
 #[tauri::command]
 async fn session(state: Tracker<'_>, db: Db<'_>) -> Result<Option<Viewer>, String> {
@@ -287,16 +292,44 @@ async fn session(state: Tracker<'_>, db: Db<'_>) -> Result<Option<Viewer>, Strin
         return Ok(None);
     }
     match state.viewer().await {
-        Ok(v) => Ok(Some(v)),
-        // Only AniList refusing the token ends the sign-in. A network drop or an outage keeps the token, so the
-        // next launch signs in again without a new login.
+        Ok(v) => {
+            cache_viewer(&db, &v);
+            Ok(Some(v))
+        }
+        // Only AniList refusing the token ends the sign-in.
         Err(e) if e.is_auth() => {
             state.set_token(None);
             let _ = db.save_token(None);
+            let _ = db.remove(VIEWER_KEY);
             Ok(None)
         }
-        Err(_) => Ok(None),
+        // A network drop or an outage keeps the user signed in, showing the account from the last successful check.
+        Err(_) => Ok(cached_viewer(&db).or_else(|| db.load_token().and_then(|t| viewer_from_token(&t)))),
     }
+}
+
+/// The account id is inside the token, which is enough to stay signed in when nothing has been cached yet
+/// (the first launch after an update). Nothing is written to the list until it has loaded.
+fn viewer_from_token(token: &str) -> Option<Viewer> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload.trim_end_matches('=')).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let sub = claims.get("sub")?;
+    let id = sub.as_u64().or_else(|| sub.as_str()?.parse().ok())?;
+    Some(Viewer { id, name: "AniList".into(), avatar: None, score_format: "POINT_10".into(), partial: true })
+}
+
+const VIEWER_KEY: &str = "viewer";
+
+/// The signed-in account, saved so it can be shown when AniList can't be reached at launch.
+fn cache_viewer(db: &Store, v: &Viewer) {
+    if let Ok(json) = serde_json::to_string(v) {
+        let _ = db.set(VIEWER_KEY, &json);
+    }
+}
+
+fn cached_viewer(db: &Store) -> Option<Viewer> {
+    db.get(VIEWER_KEY).ok().flatten().and_then(|j| serde_json::from_str(&j).ok())
 }
 
 #[tauri::command]
@@ -315,6 +348,7 @@ async fn login(app: tauri::AppHandle, state: Tracker<'_>, db: Db<'_>) -> Result<
     match state.viewer().await {
         Ok(v) => {
             db.save_token(Some(&token)).map_err(|e| e.to_string())?;
+            cache_viewer(&db, &v);
             Ok(v)
         }
         Err(e) => {
@@ -327,6 +361,7 @@ async fn login(app: tauri::AppHandle, state: Tracker<'_>, db: Db<'_>) -> Result<
 #[tauri::command]
 fn logout(state: Tracker<'_>, db: Db<'_>) -> Result<(), String> {
     state.set_token(None);
+    let _ = db.remove(VIEWER_KEY);
     db.save_token(None).map_err(|e| e.to_string())
 }
 
@@ -723,6 +758,7 @@ pub fn run() {
             search,
             trending,
             media_detail,
+            media_tip,
             person_page,
             session,
             login,
@@ -843,6 +879,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 reaper.reap_stale().await;
             });
+            koma_engine::engine::share(eng.clone());
             app.manage(eng);
             release::start_watcher(app.handle().clone());
             if cfg!(debug_assertions) {
@@ -861,4 +898,18 @@ pub fn run() {
                 app.state::<std::sync::Arc<engine::Engine>>().kill_now();
             }
         });
+}
+
+#[cfg(test)]
+mod viewer_token_tests {
+    use super::*;
+
+    #[test]
+    fn the_account_id_is_read_from_the_token() {
+        // header.{"sub":"42"}.signature
+        let v = viewer_from_token("e30.eyJzdWIiOiI0MiJ9.sig").unwrap();
+        assert_eq!((v.id, v.partial), (42, true));
+        assert!(viewer_from_token("not-a-token").is_none());
+        assert!(viewer_from_token("a.e30.b").is_none());
+    }
 }

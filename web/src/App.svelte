@@ -36,6 +36,7 @@
   import { watch, refreshWatch } from './lib/watch.svelte'
   import { toast } from './lib/toast.svelte'
   import { actionFor } from './lib/keys.svelte'
+  import { initGamepad } from './lib/gamepad.svelte'
   import { swipe } from './lib/swipe'
   import { peekPoster } from './lib/flip'
   import { behavior } from './lib/behavior.svelte'
@@ -47,6 +48,7 @@
     restoreFromDb()
     restore()
     boot()
+    initGamepad()
     refreshWatch()
     invoke<{ version: string }>('app_info').then((i) => (info = i)).catch(() => {})
     const offs: Promise<() => void>[] = [

@@ -41,7 +41,7 @@
   <h3>Keyboard shortcuts</h3>
   <p class="dim small">Every action can have any number of keys. Press “Add key”, then the key or combination you want. Esc cancels. A key that’s already used for another action in the same place moves over to the new one.</p>
   <div class="bar">
-    <input class="field" placeholder="Find an action or key" bind:value={filter} />
+    <input class="field" placeholder="Find an action or key" aria-label="Find an action or key" bind:value={filter} />
     <button class="btn ghost" onclick={() => { if (sure) { resetAll(); sure = false } else { sure = true; setTimeout(() => (sure = false), 3000) } }}>{sure ? 'Click again to confirm' : 'Reset all'}</button>
   </div>
   {#each groups as [name, list]}

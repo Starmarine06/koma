@@ -2,7 +2,7 @@
 // Run with: node --test src/lib/playerlogic.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { matchLabel, stepVolume, countdownStep, shouldReconnect, showKey, STALL_MS, MAX_STALL_RETRIES } from './playerlogic.ts'
+import { matchLabel, stepVolume, countdownStep, shouldReconnect, showKey, audioLabels, pickAudio, STALL_MS, MAX_STALL_RETRIES } from './playerlogic.ts'
 
 test('matchLabel prefers an exact label, then a loose match', () => {
   assert.equal(matchLabel(['Japanese', 'English'], 'english'), 1)
@@ -38,4 +38,26 @@ test('show memory is keyed by AniList id, then title', () => {
   assert.equal(showKey(42, 'Frieren'), '42')
   assert.equal(showKey(0, 'Frieren'), 'Frieren')
   assert.equal(showKey(null, 'Frieren'), 'Frieren')
+})
+
+test('audio labels prefer a real name, then the language, and number duplicates', () => {
+  // the two English tracks are told apart by number, not both shown as "eng"
+  assert.deepEqual(audioLabels([{ name: 'audio_1', lang: 'eng' }, { name: 'audio_2', lang: 'eng' }]), ['eng 1', 'eng 2'])
+  // a real track name is used as is
+  assert.deepEqual(audioLabels([{ name: 'Japanese', lang: 'jpn' }, { name: 'Commentary', lang: 'eng' }]), ['Japanese', 'Commentary'])
+  // no name at all falls back to the language, then to a plain position
+  assert.deepEqual(audioLabels([{ name: '', lang: 'jpn' }, {}]), ['jpn', 'Track 2'])
+  // a single track of a language is not numbered
+  assert.deepEqual(audioLabels([{ name: 'audio_1', lang: 'eng' }, { name: 'audio_2', lang: 'jpn' }]), ['eng', 'jpn'])
+})
+
+test('a remembered numbered audio track picks that track and no other', () => {
+  const labels = ['eng 1', 'eng 2']
+  assert.equal(pickAudio(labels, 'eng 2'), 1)
+  assert.equal(pickAudio(labels, 'eng 1'), 0)
+  // a single English track on the next episode is not the commentary
+  assert.equal(pickAudio(['eng', 'jpn'], 'eng 2'), -1)
+  // plain language memories still match loosely
+  assert.equal(pickAudio(['Japanese', 'English'], 'english'), 1)
+  assert.equal(pickAudio(['Japanese'], ''), -1)
 })

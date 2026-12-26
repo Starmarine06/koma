@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { LIST_NOT_READY } from './listgate'
   import { untrack } from 'svelte'
   import * as api from './api'
   import Icon from './Icon.svelte'
@@ -144,10 +145,12 @@
 
   async function bump(delta: number) {
     if (!d) return
+    // until the list has loaded, the progress on screen is not the real one: nothing is counted from it
+    if (!session.listsReady) { toast(LIST_NOT_READY, 'info', 5000); return }
     const next = Math.max(0, (entry?.progress ?? 0) + delta)
     if (total !== null && next > total) return
     saving = true
-    try { await setProgress(d, next, total) } catch (e) { toast('Couldn’t sync: ' + errText(e), 'error') } finally { saving = false }
+    try { await setProgress(d, next, total, true) } catch (e) { toast('Couldn’t sync: ' + errText(e), 'error') } finally { saving = false }
   }
 
   // how much you'd like it
