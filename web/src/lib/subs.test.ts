@@ -2,7 +2,7 @@
 // Run with: node --test src/lib/subs.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseCues, activeAt, hlsSubSegments, vttTimestampOffset, shiftCues } from './subs.ts'
+import { parseCues, activeAt, hlsSubSegments, vttTimestampOffset, shiftCues, assCues, toVtt } from './subs.ts'
 
 test('a playlist gives absolute segment addresses and skips tags', () => {
   const pl = '#EXTM3U\r\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg1.vtt\n#EXTINF:6.0,\n/abs/seg2.vtt?x=1\n#EXT-X-ENDLIST\n'
@@ -43,4 +43,11 @@ test('shifted cues still show at the right moment', () => {
 test('cues that end before zero after a shift are dropped', () => {
   const cues = shiftCues(parseCues('1\n00:00:01,000 --> 00:00:02,000\nhello\n'), -5)
   assert.equal(cues.length, 0)
+})
+
+test('styled subtitles become plain cues and then WebVTT', () => {
+  const ass = '[Events]\nDialogue: 0,0:00:01.50,0:00:03.00,Default,,0,0,0,,{\\an8}Hello, there\\Nfriend\nDialogue: 0,0:00:04.00,0:00:05.00,Sign,,0,0,0,,{\\p1}m 0 0 l 10 10\n'
+  const cues = assCues(ass)
+  assert.deepEqual(cues, [{ start: 1.5, end: 3, html: 'Hello, there<br>friend' }])
+  assert.equal(toVtt(cues, 0.5), 'WEBVTT\n\n00:00:02.000 --> 00:00:03.500\nHello, there\nfriend\n')
 })

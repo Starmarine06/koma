@@ -232,10 +232,8 @@ fn cache_get(key: &str, playlist: bool) -> Option<(String, String, std::sync::Ar
     let ttl = if playlist { 20 } else { 1800 };
     (at.elapsed().as_secs() < ttl).then(|| (ctype.clone(), fin.clone(), body.clone()))
 }
-/// Largest piece the Linux media server remembers.
-#[cfg(target_os = "linux")]
+/// Largest piece the local media server remembers.
 pub(crate) const CACHE_PIECE: u64 = CACHE_ITEM_MAX as u64;
-#[cfg(target_os = "linux")]
 pub(crate) fn is_cached(key: &str) -> bool {
     cache_get(key, false).is_some()
 }

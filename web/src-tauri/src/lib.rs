@@ -14,16 +14,10 @@ mod cinema;
 mod downloads;
 mod fillers;
 mod media;
-#[cfg(target_os = "linux")]
 mod loopback;
-#[cfg(not(target_os = "linux"))]
-mod loopback {
-    /// Only Linux needs a local media server; elsewhere the custom protocols do the job.
-    #[tauri::command]
-    pub fn media_base() -> Option<String> {
-        None
-    }
-}
+mod cast;
+mod cast_dlna;
+mod cast_v2;
 mod player;
 mod release;
 mod backup;
@@ -699,6 +693,7 @@ pub fn run() {
         .manage(player::Player::default())
         .manage(downloads::Jobs::default())
         .manage(profiles::Unlocked::default())
+        .manage(cast::Cast::default())
         .manage(std::sync::Arc::new(torrent::Torrents::default()))
         .manage(std::sync::Arc::new(transcode::Transcodes::default()))
         .register_asynchronous_uri_scheme_protocol("kimg", move |ctx, request, responder| {
@@ -753,6 +748,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             app_info,
             loopback::media_base,
+            cast::cast_devices,
+            cast::cast_start,
+            cast::cast_status,
+            cast::cast_control,
+            cast::cast_stop,
             pip_open,
             reco,
             reco_feed,
@@ -932,6 +932,7 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                cast::shutdown(app);
                 app.state::<std::sync::Arc<engine::Engine>>().kill_now();
             }
         });

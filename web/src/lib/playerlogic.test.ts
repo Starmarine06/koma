@@ -2,7 +2,7 @@
 // Run with: node --test src/lib/playerlogic.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { matchLabel, stepVolume, countdownStep, shouldReconnect, showKey, audioLabels, pickAudio, STALL_MS, MAX_STALL_RETRIES } from './playerlogic.ts'
+import { matchLabel, stepVolume, countdownStep, shouldReconnect, showKey, audioLabels, pickAudio, STALL_MS, MAX_STALL_RETRIES, castVideo } from './playerlogic.ts'
 
 test('matchLabel prefers an exact label, then a loose match', () => {
   assert.equal(matchLabel(['Japanese', 'English'], 'english'), 1)
@@ -60,4 +60,12 @@ test('a remembered numbered audio track picks that track and no other', () => {
   // plain language memories still match loosely
   assert.equal(pickAudio(['Japanese', 'English'], 'english'), 1)
   assert.equal(pickAudio(['Japanese'], ''), -1)
+})
+
+test('casting reads the source address, never the player proxy', () => {
+  const bases = { local: 'http://klocal.localhost/', trans: 'http://ktrans.localhost/', stream: 'http://kstream.localhost/' }
+  const up = { url: 'https://cdn.example/a.mp4', headers: [['Referer', 'https://x']] }
+  assert.deepEqual(castVideo('http://kstream.localhost/https%3A%2F%2Fcdn?h=1', false, up, bases), { kind: 'remote', path: up.url, headers: up.headers })
+  assert.deepEqual(castVideo('http://klocal.localhost/Show%2F1.mp4', false, up, bases), { kind: 'file', path: 'Show/1.mp4', headers: [] })
+  assert.deepEqual(castVideo('http://ktrans.localhost/abc/master.m3u8', true, up, bases), { kind: 'converted', path: 'abc/master.m3u8', headers: [] })
 })

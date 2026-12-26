@@ -1,6 +1,18 @@
 // Pure helpers for the player. No Svelte, no DOM, so they can run under `node --test`.
 
 /** Index of the entry that best matches a remembered label: exact first, then a loose contains check. */
+/** What the casting server should read for the video on screen. `src` is the address the player uses. */
+export function castVideo(
+  src: string, converted: boolean, upstream: { url: string; headers: [string, string][] },
+  bases: { local: string; trans: string; stream: string },
+): { kind: 'remote' | 'file' | 'converted'; path: string; headers: [string, string][] } {
+  // a conversion lives in its own folder, so everything after the route is the path
+  if (converted) return { kind: 'converted', path: decodeURIComponent(src.slice(bases.trans.length)), headers: [] }
+  if (src.startsWith(bases.local)) return { kind: 'file', path: decodeURIComponent(src.slice(bases.local.length)), headers: [] }
+  if (src.startsWith(bases.stream)) return { kind: 'remote', path: upstream.url, headers: upstream.headers }
+  return { kind: 'remote', path: src, headers: upstream.headers }
+}
+
 export function matchLabel(labels: string[], want: string | undefined | null): number {
   const w = (want ?? '').trim().toLowerCase()
   if (!w) return -1

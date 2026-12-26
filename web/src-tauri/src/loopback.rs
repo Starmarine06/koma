@@ -1,24 +1,43 @@
-//! Linux only. WebKitGTK plays media through GStreamer, which can't read the app's custom protocols,
+//! A small HTTP server for video. Casting uses the helpers on every system; the server started here is
+//! Linux only: WebKitGTK plays media through GStreamer, which can't read the app's custom protocols,
 //! so the same four routes (kimg, klocal, ktrans, kstream) are served over HTTP on 127.0.0.1.
 //! A random token in every address keeps other programs and web pages out.
 use crate::media::{self, Resp};
 use futures_util::StreamExt;
 use koma_ext::net::{self, NetPolicy};
+#[cfg(target_os = "linux")]
 use koma_store::Store;
-use std::io::{Read, SeekFrom};
-use tauri::{AppHandle, Manager};
+#[cfg(target_os = "linux")]
+use std::io::Read;
+use std::io::SeekFrom;
+#[cfg(target_os = "linux")]
+use tauri::AppHandle;
+#[cfg(target_os = "linux")]
+use tauri::Manager;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+#[cfg(target_os = "linux")]
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 pub struct MediaBase(pub Option<String>);
 
 /// Where the UI should load media from. None means the custom protocols work (Windows).
+#[cfg(target_os = "linux")]
 #[tauri::command]
 pub fn media_base(base: tauri::State<'_, MediaBase>) -> Option<String> {
     base.0.clone()
 }
 
+/// Only Linux needs a local media server; elsewhere the custom protocols do the job.
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+pub fn media_base() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct Ctx {
     app: AppHandle,
@@ -27,6 +46,7 @@ struct Ctx {
     token: String,
 }
 
+#[cfg(target_os = "linux")]
 fn token() -> std::io::Result<String> {
     let mut b = [0u8; 24];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
@@ -34,6 +54,7 @@ fn token() -> std::io::Result<String> {
 }
 
 /// Starts the server and returns the address every media URL begins with.
+#[cfg(target_os = "linux")]
 pub fn start(app: AppHandle, http: reqwest::Client, stream_http: reqwest::Client) -> std::io::Result<String> {
     let std = std::net::TcpListener::bind("127.0.0.1:0")?;
     std.set_nonblocking(true)?;
@@ -57,14 +78,14 @@ pub fn start(app: AppHandle, http: reqwest::Client, stream_http: reqwest::Client
     Ok(base)
 }
 
-struct Request {
-    method: String,
-    path: String,
-    query: String,
-    range: Option<String>,
+pub(crate) struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub range: Option<String>,
 }
 
-async fn read_request(sock: &mut TcpStream) -> Option<Request> {
+pub(crate) async fn read_request(sock: &mut TcpStream) -> Option<Request> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -91,7 +112,7 @@ fn parse_request(text: &str) -> Option<Request> {
     Some(Request { method, path: path.to_owned(), query: query.to_owned(), range })
 }
 
-fn head(status: u16, headers: &[(&str, &str)]) -> Vec<u8> {
+pub(crate) fn head(status: u16, headers: &[(&str, &str)]) -> Vec<u8> {
     let mut s = format!("HTTP/1.1 {status} OK\r\nConnection: close\r\n");
     s.push_str("Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\n");
     s.push_str("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n");
@@ -122,13 +143,13 @@ async fn send(sock: &mut TcpStream, r: Resp, body: bool) -> std::io::Result<()> 
     Ok(())
 }
 
-async fn empty(sock: &mut TcpStream, status: u16) -> std::io::Result<()> {
+pub(crate) async fn empty(sock: &mut TcpStream, status: u16) -> std::io::Result<()> {
     sock.write_all(&head(status, &[("Content-Length", "0")])).await
 }
 
 /// A file from disk, sent in full or as the asked range. Unlike the protocol handler it never
 /// cuts a range short, because GStreamer treats the end of a response as the end of the file.
-async fn send_file(sock: &mut TcpStream, root: std::path::PathBuf, req: &Request) -> std::io::Result<()> {
+pub(crate) async fn send_file(sock: &mut TcpStream, root: std::path::PathBuf, req: &Request) -> std::io::Result<()> {
     let rel = urlencoding::decode(req.path.trim_start_matches('/')).map(|c| c.into_owned()).unwrap_or_default();
     let Some(path) = media::inside(&root, &rel) else { return empty(sock, 403).await };
     let Ok(mut f) = tokio::fs::File::open(&path).await else { return empty(sock, 404).await };
@@ -171,11 +192,13 @@ fn is_playlist(url: &str) -> bool {
 
 /// A remote stream. Playlists and small pieces share the protocol handler's cache; anything
 /// big (a direct video file) is passed through as it arrives.
-async fn send_stream(sock: &mut TcpStream, http: reqwest::Client, req: &Request) -> std::io::Result<()> {
+///
+/// `trusted` is one address that is allowed although it is on this PC (the torrent player's).
+pub(crate) async fn send_stream(sock: &mut TcpStream, http: reqwest::Client, req: &Request, trusted: Option<&str>) -> std::io::Result<()> {
     let Ok(url) = urlencoding::decode(req.path.trim_start_matches('/')).map(|c| c.into_owned()) else {
         return empty(sock, 400).await;
     };
-    if net::check_url_app(&url, NetPolicy::app()).is_err() {
+    if trusted != Some(url.as_str()) && net::check_url_app(&url, NetPolicy::app()).is_err() {
         return empty(sock, 403).await;
     }
     let headers = media::query_param(&req.query, "h");
@@ -265,6 +288,7 @@ async fn send_stream(sock: &mut TcpStream, http: reqwest::Client, req: &Request)
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 async fn serve(mut sock: TcpStream, ctx: Ctx) -> std::io::Result<()> {
     let Some(mut req) = read_request(&mut sock).await else { return Ok(()) };
     let Some(rest) = req.path.strip_prefix(&format!("/{}/", ctx.token)) else {
@@ -277,7 +301,7 @@ async fn serve(mut sock: TcpStream, ctx: Ctx) -> std::io::Result<()> {
         return empty(&mut sock, 204).await;
     }
     match route.as_str() {
-        "kstream" => send_stream(&mut sock, ctx.stream_http, &req).await,
+        "kstream" => send_stream(&mut sock, ctx.stream_http, &req, None).await,
         "klocal" => {
             let root = crate::downloads::root(&ctx.app, &ctx.app.state::<Store>());
             send_file(&mut sock, root, &req).await

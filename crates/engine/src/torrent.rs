@@ -79,6 +79,11 @@ impl Torrents {
             .copied()
     }
 
+    /// Whether an address belongs to the server that plays torrents.
+    pub fn serves(&self, url: &str) -> bool {
+        self.port.get().is_some_and(|p| url.starts_with(&format!("http://127.0.0.1:{p}/")))
+    }
+
     /// Adds the magnet, waits for its file list, and returns a local URL for the file to play.
     /// Only magnet links are accepted: a plain http URL would make the torrent engine fetch arbitrary addresses.
     /// `url` is a magnet link, optionally ending in `#idx=N` to name the file.

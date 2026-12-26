@@ -3,7 +3,7 @@
   import * as api from './api'
   import Icon from './Icon.svelte'
   import { player, playerPrefs, savePlayerPrefs, playerDefaults, SUB_FONTS, getShowPrefs, setShowPrefs, type ShowPrefs } from './playerstate.svelte'
-  import { matchLabel, stepVolume, countdownStep, shouldReconnect, showKey, audioLabels, pickAudio, STALL_MS } from './playerlogic'
+  import { matchLabel, stepVolume, countdownStep, shouldReconnect, showKey, audioLabels, pickAudio, STALL_MS, castVideo } from './playerlogic'
   import { NIGHT, nightRoute, canRouteSound, type NightNode } from './nightgraph'
   import { tagFor, fillerNumbers, nextUnskipped, type EpisodeFlag } from './fillerlogic'
   import { loadFillers } from './fillers'
@@ -12,12 +12,13 @@
   import { stream, streamKind, absolutize } from './stream'
   import { rating } from './rating.svelte'
   import { media, isMedia } from './media'
-  import { activeAt, cleanCueText, hlsSubSegments, labelMatches, parseCues, shiftCues, sniffFormat, vttTimestampOffset, type Cue } from './subs'
+  import { activeAt, cleanCueText, hlsSubSegments, labelMatches, parseCues, shiftCues, sniffFormat, vttTimestampOffset, type Cue, assCues, toVtt } from './subs'
   import { clock, errText, chapterNumber } from './util'
   import { data } from './data.svelte'
   import { touch } from './recent.svelte'
   import { record } from './history.svelte'
   import { takeWarm, warmNext } from './warm'
+  import CastPanel from './CastPanel.svelte'
   import { actionFor, keysOf, pretty, hint } from './keys.svelte'
   const HELP: [string, string][] = [['p-toggle', 'Play or pause'], ['p-seek-fwd', 'Seek forward'], ['p-seek-back', 'Seek back'], ['p-skip-fwd', 'Skip forward'], ['p-skip-back', 'Skip back'], ['p-vol-up', 'Volume up'], ['p-vol-down', 'Volume down'], ['p-mute', 'Mute'], ['p-fullscreen', 'Full screen'], ['p-pip', 'Picture in picture'], ['p-subs', 'Subtitles on or off'], ['p-sub-earlier', 'Subtitles earlier'], ['p-sub-later', 'Subtitles later'], ['p-speed-down', 'Slower'], ['p-speed-up', 'Faster'], ['p-frame-fwd', 'Next frame (paused)'], ['p-next', 'Next episode'], ['p-prev', 'Previous episode'], ['p-skip-intro', 'Skip opening or ending'], ['p-episodes', 'Episode list'], ['p-shot', 'Screenshot'], ['p-close', 'Close menu / leave full screen / close']]
   import { toast } from './toast.svelte'
@@ -874,6 +875,53 @@
   // ---- Koma's own picture in picture: a small always-on-top window that plays the same stream
   let curSrc: { url: string; kind: 'hls' | 'dash' | 'file'; headers: [string, string][]; converted: boolean } | null = null
   let pipOpen = $state(false)
+  let castOpen = $state(false)
+  let castSaved = 0
+
+  function openCast() {
+    if (!el || !curSrc || loading || el.readyState < 1) { toast('The video is still loading. Try casting again in a moment.', 'info', 3500); return }
+    menu = 'none'
+    cancelUpNext()
+    castOpen = true
+    el.pause()
+  }
+
+  /** The video on screen, described for the casting server. */
+  async function castSource() {
+    if (!el || !curSrc) throw new Error('The video is still loading.')
+    const bases = { local: media('x', 'klocal').slice(0, -1), trans: media('x', 'ktrans').slice(0, -1), stream: media('x', 'kstream').slice(0, -1) }
+    const video = castVideo(curSrc.url, curSrc.converted, videos[vIdx], bases)
+    return { ...video, title: `${ctx.title} · ${chapter?.name ?? ''}`, position: el.currentTime, subtitles: await castSubs() }
+  }
+
+  /** The chosen subtitle track as WebVTT, or nothing. */
+  async function castSubs(): Promise<string | null> {
+    const t = tracks.find((x) => x.id === subId)
+    if (!t) return null
+    try {
+      if (t.kind === 'hls') return toVtt(await hlsCues(t), subDelay)
+      const text = await subText(t)
+      return toVtt(sniffFormat(text, t.url ?? '') === 'ass' ? assCues(text) : parseCues(text), subDelay)
+    } catch {
+      toast('Couldn’t send the subtitles to the other screen.', 'error', 4000)
+      return null
+    }
+  }
+
+  /** How far the other screen is. Kept here so the resume point and watched mark follow it. */
+  function castProgress(at: number) {
+    if (at < 5 || Math.abs(at - castSaved) < 15) return
+    castSaved = at
+    seekTo(at)
+    saveResume()
+  }
+
+  function closeCast(at: number, finished: boolean) {
+    castOpen = false
+    castSaved = 0
+    if (finished && duration && at > duration * 0.85) { seekTo(duration - 0.5); onEnded() }
+    else if (at > 5) { seekTo(at); saveResume() }
+  }
   let pipOffs: (() => void)[] = []
   async function pip() {
     if (pipOpen) { await emit('pip-close', {}); return }
@@ -1273,7 +1321,7 @@
   // ================= keyboard =================
 
   function onKey(e: KeyboardEvent) {
-    if (pipOpen) return // the app is in front; keys belong to it
+    if (pipOpen || castOpen) return // the app is in front, or the cast panel: keys belong to it
     const t = e.target as HTMLElement | null
     // text fields keep every key; a focused slider keeps only the keys that move it
     const slider = t instanceof HTMLInputElement && t.type === 'range'
@@ -1290,6 +1338,7 @@
 
   /** Every player command, from a key press or the right-click menu. */
   function run(id: string) {
+    if (castOpen) return
     wake()
     switch (id) {
       case 'p-close':
@@ -1394,12 +1443,12 @@
       artwork: ctx.cover ? [{ src: api.img(ctx.cover), sizes: '460x650', type: 'image/jpeg' }] : [],
     })
     const h = navigator.mediaSession
-    h.setActionHandler('play', () => play())
+    h.setActionHandler('play', () => { if (!castOpen) play() })
     h.setActionHandler('pause', () => el?.pause())
-    h.setActionHandler('seekbackward', () => seekBy(-playerPrefs.skipSeconds))
-    h.setActionHandler('seekforward', () => seekBy(playerPrefs.skipSeconds))
-    h.setActionHandler('nexttrack', hasNext ? () => go(-1) : null)
-    h.setActionHandler('previoustrack', hasPrev ? () => go(1) : null)
+    h.setActionHandler('seekbackward', () => { if (!castOpen) seekBy(-playerPrefs.skipSeconds) })
+    h.setActionHandler('seekforward', () => { if (!castOpen) seekBy(playerPrefs.skipSeconds) })
+    h.setActionHandler('nexttrack', hasNext ? () => { if (!castOpen) go(-1) } : null)
+    h.setActionHandler('previoustrack', hasPrev ? () => { if (!castOpen) go(1) } : null)
   })
 
   const picture = $derived(
@@ -1420,7 +1469,7 @@
   <!-- svelte-ignore a11y_media_has_caption -->
   <video bind:this={el} playsinline preload="auto"
     ontimeupdate={onTime} onloadedmetadata={onMeta} onprogress={onTime} onerror={onError}
-    onplay={() => { playing = true; ended = false; cancelUpNext(); touch('anime', ctx?.media?.id); if (!fsTried && playerPrefs.autoFullscreen) { fsTried = true; toggleFullscreen() } }} onpause={() => { playing = false; saveResume(); keepAwake(false) }}
+    onplay={() => { if (castOpen) { el?.pause(); return } playing = true; ended = false; cancelUpNext(); touch('anime', ctx?.media?.id); if (!fsTried && playerPrefs.autoFullscreen) { fsTried = true; toggleFullscreen() } }} onpause={() => { playing = false; saveResume(); keepAwake(false) }}
     onplaying={() => { buffering = false; playing = true; fromSaved = false; disarmStall(); offerStartOver(); applyAudio(); audioCheck(); keepAwake(true); if (!remembered) { remembered = true; rememberStream(key, videos, vIdx, via) } }} onwaiting={() => { buffering = true; armStall() }} oncanplay={() => { buffering = false; disarmStall() }}
     onseeked={onTime} onended={onEnded} ondurationchange={onMeta}
     style:filter={picture}
@@ -1536,11 +1585,16 @@
       <button class="ic" class:on={subId !== 'off'} onclick={() => (menu = menu === 'subs' ? 'none' : 'subs')} aria-label="Subtitles" title="Subtitles (C)"><Icon name="cc" size={20} /></button>
       <button class="ic" onclick={() => (menu = menu === 'episodes' ? 'none' : 'episodes')} aria-label="Episodes" title="Episodes (E)" disabled={!!player.local}><Icon name="list" size={20} /></button>
       <button class="ic" onclick={() => (menu = menu === 'settings' ? 'none' : 'settings')} aria-label="Playback settings" title="Settings"><Icon name="settings" size={20} /></button>
+      <button class="ic" onclick={openCast} aria-label="Play on another screen" title="Play on a TV or phone"><Icon name="cast" size={20} /></button>
       <button class="ic" onclick={pip} aria-label="Picture in picture" title="Picture in picture"><Icon name="pip" size={19} /></button>
       <button class="ic" onclick={shot} aria-label="Screenshot" title="Save a screenshot (Shift+S)"><Icon name="image" size={20} /></button>
       <button class="ic" onclick={toggleFullscreen} aria-label={fullscreen ? 'Exit full screen' : 'Full screen'} title="Full screen (F)"><Icon name={fullscreen ? 'unfullscreen' : 'fullscreen'} size={20} /></button>
     </div>
   </div>
+
+  {#if castOpen}
+    <CastPanel source={castSource} duration={duration} onprogress={castProgress} onclose={closeCast} />
+  {/if}
 
   {#if menu !== 'none'}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->

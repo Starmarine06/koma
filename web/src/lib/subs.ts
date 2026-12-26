@@ -67,6 +67,35 @@ export function activeAt(cues: Cue[], t: number): Cue[] {
 }
 
 
+/** The words and timing of a styled (ASS) subtitle file, without the styling. */
+export function assCues(text: string): Cue[] {
+  const cues: Cue[] = []
+  for (const line of text.replace(/\r\n?/g, '\n').split('\n')) {
+    if (!line.startsWith('Dialogue:')) continue
+    const parts = line.slice(9).split(',')
+    if (parts.length < 10) continue
+    const start = stamp(parts[1])
+    const end = stamp(parts[2])
+    const raw = parts.slice(9).join(',')
+    // vector drawings are written as text in these files
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || /\\p[1-9]/.test(raw)) continue
+    const html = cleanCueText(raw.replace(/\{[^}]*\}/g, '').replace(/\\[Nn]/g, '\n').replace(/\\h/g, ' ').trim())
+    if (html) cues.push({ start, end, html })
+  }
+  return cues.sort((x, y) => x.start - y.start)
+}
+
+/** Cues written out as a WebVTT file, shifted by the viewer's subtitle delay. For screens that draw their own. */
+export function toVtt(cues: Cue[], delay = 0): string {
+  const at = (s: number) => {
+    const ms = Math.round(Math.max(0, s) * 1000)
+    const two = (n: number) => String(n).padStart(2, '0')
+    return `${two(Math.floor(ms / 3600000))}:${two(Math.floor(ms / 60000) % 60)}:${two(Math.floor(ms / 1000) % 60)}.${String(ms % 1000).padStart(3, '0')}`
+  }
+  const body = shiftCues(cues, delay).map((c) => `${at(c.start)} --> ${at(c.end)}\n${c.html.replace(/<br>/g, '\n').replace(/&quot;/g, '"').replace(/&#39;/g, "'")}`)
+  return `WEBVTT\n\n${body.join('\n\n')}\n`
+}
+
 /** Languages offered for subtitles, with the words a track label may use for each. */
 export const SUB_LANGS: [string, string, string[]][] = [
   ['en', 'English', ['english']], ['ja', 'Japanese', ['japanese', '日本語']], ['es', 'Spanish', ['spanish', 'español', 'espanol']],
