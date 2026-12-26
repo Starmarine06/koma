@@ -2,7 +2,7 @@
 import { roomKeys, seal, unseal, newCode, cleanCode, type Beat } from './party'
 
 /** The relay's address. Settable for testing or a relay of your own. */
-const RELAY = ''
+const RELAY = 'wss://koma-relay.high-utility-api.workers.dev'
 const relayUrl = () => localStorage.getItem('koma.relay') || RELAY
 
 export const party = $state({
