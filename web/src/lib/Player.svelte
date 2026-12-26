@@ -19,6 +19,9 @@
   import { record } from './history.svelte'
   import { takeWarm, warmNext } from './warm'
   import CastPanel from './CastPanel.svelte'
+  import PartyPanel from './PartyPanel.svelte'
+  import { party, onBeat, send as sendBeat } from './party.svelte'
+  import { isNews, expectedAt, DRIFT, type Beat } from './party'
   import { actionFor, keysOf, pretty, hint } from './keys.svelte'
   const HELP: [string, string][] = [['p-toggle', 'Play or pause'], ['p-seek-fwd', 'Seek forward'], ['p-seek-back', 'Seek back'], ['p-skip-fwd', 'Skip forward'], ['p-skip-back', 'Skip back'], ['p-vol-up', 'Volume up'], ['p-vol-down', 'Volume down'], ['p-mute', 'Mute'], ['p-fullscreen', 'Full screen'], ['p-pip', 'Picture in picture'], ['p-subs', 'Subtitles on or off'], ['p-sub-earlier', 'Subtitles earlier'], ['p-sub-later', 'Subtitles later'], ['p-speed-down', 'Slower'], ['p-speed-up', 'Faster'], ['p-frame-fwd', 'Next frame (paused)'], ['p-next', 'Next episode'], ['p-prev', 'Previous episode'], ['p-skip-intro', 'Skip opening or ending'], ['p-episodes', 'Episode list'], ['p-shot', 'Screenshot'], ['p-close', 'Close menu / leave full screen / close']]
   import { toast } from './toast.svelte'
@@ -262,6 +265,7 @@
     error = ''
     teardownEngines()
     curSrc = null
+    partyReady = false
     if (v.url.startsWith('magnet:')) {
       swarm = 'Finding peers…'
       const poll = setInterval(async () => {
@@ -876,6 +880,67 @@
   let curSrc: { url: string; kind: 'hls' | 'dash' | 'file'; headers: [string, string][]; converted: boolean } | null = null
   let pipOpen = $state(false)
   let castOpen = $state(false)
+
+  // ---- watch together ----
+  let partyOpen = $state(false)
+  /** This viewer's own shift, for copies that are cut differently. */
+  let partyOffset = $state(0)
+  let partyElsewhere = $state('')
+  /** What the room last said (or was told), and when. */
+  let room: { paused: boolean; at: number; heard: number } | null = null
+  /** False while a video is being opened, so its own start and resume jump aren't sent to the room. */
+  let partyReady = false
+
+  const beat = (kind: Beat['kind'] = 'state'): Beat => ({ kind, paused: el?.paused ?? true, at: (el?.currentTime ?? 0) - partyOffset, show: ctx.title, ep: number })
+
+  /** This player changed: tell the room, unless it is only doing what the room said. */
+  function partyTell(always = false) {
+    if (!el || party.status !== 'on' || !partyReady || castOpen || pipOpen || ended) return
+    const b = beat()
+    if (!always && !isNews(room, b.paused, b.at, Date.now())) return
+    room = { paused: b.paused, at: b.at, heard: Date.now() }
+    sendBeat(b)
+  }
+
+  /** Puts this player where the room is. */
+  function partyFollow() {
+    if (!el || !room || !partyReady || castOpen || pipOpen) return
+    const to = expectedAt(room, Date.now()) + partyOffset
+    if (Math.abs(el.currentTime - to) > (room.paused ? 0.3 : DRIFT)) seekTo(to)
+    if (room.paused && !el.paused) el.pause()
+    else if (!room.paused && el.paused && !ended) play()
+  }
+
+  function partyHear(b: Beat) {
+    if (b.kind === 'hello') { if (party.host) partyTell(true); return }
+    const same = b.show === ctx.title && b.ep === number
+    partyElsewhere = same ? '' : `${b.show}, episode ${b.ep}`
+    if (!same) return
+    room = { paused: b.paused, at: b.at, heard: Date.now() }
+    partyFollow()
+  }
+
+  /** The video can play: join where the room is, or (the host, on a new episode) lead the room here. */
+  function partyArrive() {
+    if (partyReady) return
+    partyReady = true
+    if (party.status !== 'on') return
+    if (room && !partyElsewhere) partyFollow()
+    else if (party.host) partyTell(true)
+    else sendBeat(beat('hello'))
+  }
+
+  $effect(() => {
+    onBeat(partyHear)
+    // the host repeats where it is, so anyone who drifted or missed a message catches up
+    const tick = setInterval(() => { if (party.host && party.peers > 1 && !partyElsewhere) partyTell(true) }, 5000)
+    return () => { clearInterval(tick); onBeat(null) }
+  })
+  $effect(() => { partyOffset; untrack(partyFollow) })
+  $effect(() => { if (party.status === 'off') { room = null; partyElsewhere = '' } })
+  // a new episode is a new place: what the room said about the last one no longer applies
+  $effect(() => { chapter; room = null; partyElsewhere = '' })
+
   let castSaved = 0
 
   function openCast() {
@@ -1469,9 +1534,9 @@
   <!-- svelte-ignore a11y_media_has_caption -->
   <video bind:this={el} playsinline preload="auto"
     ontimeupdate={onTime} onloadedmetadata={onMeta} onprogress={onTime} onerror={onError}
-    onplay={() => { if (castOpen) { el?.pause(); return } playing = true; ended = false; cancelUpNext(); touch('anime', ctx?.media?.id); if (!fsTried && playerPrefs.autoFullscreen) { fsTried = true; toggleFullscreen() } }} onpause={() => { playing = false; saveResume(); keepAwake(false) }}
-    onplaying={() => { buffering = false; playing = true; fromSaved = false; disarmStall(); offerStartOver(); applyAudio(); audioCheck(); keepAwake(true); if (!remembered) { remembered = true; rememberStream(key, videos, vIdx, via) } }} onwaiting={() => { buffering = true; armStall() }} oncanplay={() => { buffering = false; disarmStall() }}
-    onseeked={onTime} onended={onEnded} ondurationchange={onMeta}
+    onplay={() => { if (castOpen) { el?.pause(); return } partyTell(); playing = true; ended = false; cancelUpNext(); touch('anime', ctx?.media?.id); if (!fsTried && playerPrefs.autoFullscreen) { fsTried = true; toggleFullscreen() } }} onpause={() => { partyTell(); playing = false; saveResume(); keepAwake(false) }}
+    onplaying={() => { partyArrive(); buffering = false; playing = true; fromSaved = false; disarmStall(); offerStartOver(); applyAudio(); audioCheck(); keepAwake(true); if (!remembered) { remembered = true; rememberStream(key, videos, vIdx, via) } }} onwaiting={() => { buffering = true; armStall() }} oncanplay={() => { buffering = false; disarmStall() }}
+    onseeked={() => { onTime(); partyTell() }} onended={onEnded} ondurationchange={onMeta}
     style:filter={picture}
     onclick={onPictureClick} ondblclick={onDblClick}></video>
 
@@ -1585,12 +1650,17 @@
       <button class="ic" class:on={subId !== 'off'} onclick={() => (menu = menu === 'subs' ? 'none' : 'subs')} aria-label="Subtitles" title="Subtitles (C)"><Icon name="cc" size={20} /></button>
       <button class="ic" onclick={() => (menu = menu === 'episodes' ? 'none' : 'episodes')} aria-label="Episodes" title="Episodes (E)" disabled={!!player.local}><Icon name="list" size={20} /></button>
       <button class="ic" onclick={() => (menu = menu === 'settings' ? 'none' : 'settings')} aria-label="Playback settings" title="Settings"><Icon name="settings" size={20} /></button>
+      <button class="ic" class:on={party.status !== 'off'} onclick={() => { menu = 'none'; partyOpen = !partyOpen }} aria-label="Watch together" title="Watch together"><Icon name="people" size={20} /></button>
       <button class="ic" onclick={openCast} aria-label="Play on another screen" title="Play on a TV or phone"><Icon name="cast" size={20} /></button>
       <button class="ic" onclick={pip} aria-label="Picture in picture" title="Picture in picture"><Icon name="pip" size={19} /></button>
       <button class="ic" onclick={shot} aria-label="Screenshot" title="Save a screenshot (Shift+S)"><Icon name="image" size={20} /></button>
       <button class="ic" onclick={toggleFullscreen} aria-label={fullscreen ? 'Exit full screen' : 'Full screen'} title="Full screen (F)"><Icon name={fullscreen ? 'unfullscreen' : 'fullscreen'} size={20} /></button>
     </div>
   </div>
+
+  {#if partyOpen}
+    <PartyPanel hello={() => beat('hello')} bind:offset={partyOffset} elsewhere={partyElsewhere} onclose={() => (partyOpen = false)} />
+  {/if}
 
   {#if castOpen}
     <CastPanel source={castSource} duration={duration} onprogress={castProgress} onclose={closeCast} />

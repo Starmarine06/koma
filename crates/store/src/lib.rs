@@ -19,11 +19,32 @@ pub struct Store {
 /// when the stored version is lower, so each one happens exactly once.
 pub const SCHEMA_VERSION: i64 = 2;
 
+/// Before an update changes the tables of an existing database, saves it as it was next to it
+/// (`koma.before-v2.db`), without the sign-in. A copy that can't be made doesn't stop the app.
+fn keep_a_copy(path: &Path) {
+    let _ = (|| -> Result<()> {
+        if !path.is_file() {
+            return Ok(());
+        }
+        let copy = path.with_extension(format!("before-v{SCHEMA_VERSION}.db"));
+        let conn = Connection::open(path)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let tables: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table'", [], |r| r.get(0))?;
+        if version >= SCHEMA_VERSION || tables == 0 || copy.exists() {
+            return Ok(());
+        }
+        conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
+        Connection::open(&copy)?.execute_batch("DELETE FROM settings WHERE key='token'; VACUUM;")?;
+        Ok(())
+    })();
+}
+
 pub type StoreError = rusqlite::Error;
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        keep_a_copy(path);
         Self::from_conn(Connection::open(path)?)
     }
 
@@ -675,6 +696,25 @@ mod origin_tests {
         let installed = vec![row("7", Some("https://a.example/index.json"))];
         assert!(conflicting_install(&installed, &row("7", Some("https://a.example/index.json"))).is_none());
         assert!(conflicting_install(&installed, &row("8", Some("https://b.example/index.json"))).is_none());
+    }
+
+    #[test]
+    fn a_copy_is_kept_before_an_upgrade_without_the_sign_in() {
+        let dir = std::env::temp_dir().join(format!("koma-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("koma.db");
+        let copy = dir.join(format!("koma.before-v{SCHEMA_VERSION}.db"));
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO settings VALUES ('token','secret'), ('theme','dark'); PRAGMA user_version=1;").unwrap();
+        drop(c);
+        keep_a_copy(&path);
+        let c = rusqlite::Connection::open(&copy).unwrap();
+        let keys: String = c.query_row("SELECT group_concat(key) FROM settings", [], |r| r.get(0)).unwrap();
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!((keys.as_str(), v), ("theme", 1));
+        drop(c);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
