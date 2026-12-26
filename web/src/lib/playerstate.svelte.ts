@@ -22,13 +22,15 @@ export interface PlayerPrefs {
   askScoreAt: 85 | 90 | 95 | 100 // percent of the last episode; 100 is when it ends
   brightness: number; contrast: number; saturation: number // percent
   boost: 1 | 1.5 | 2 // extra loudness on top of the volume (downloads and HLS only)
+  night: boolean // night mode: compressor and a voice lift so dialogue stays clear at low volume
+  skipFiller: boolean // autoplay and Next pass over filler episodes (anime with a MAL id)
 }
 
 const KEY = 'koma.player'
 export const playerDefaults: PlayerPrefs = {
   volume: 1, muted: false, speed: 1, fit: 'contain', subSize: 100, subBg: 'shadow', subLift: 6, subDefault: true, subLang: 'en',
   subFont: 'sans', subColor: '#ffffff', subWeight: 600, subBoxOpacity: 72, skipSeconds: 10, arrowSeconds: 5, hideDelay: 2.8,
-  dblClick: 'fullscreen', wheel: 'volume', timeMode: 'both', autoFullscreen: false, askScoreAt: 85, brightness: 100, contrast: 100, saturation: 100, boost: 1,
+  dblClick: 'fullscreen', wheel: 'volume', timeMode: 'both', autoFullscreen: false, askScoreAt: 85, brightness: 100, contrast: 100, saturation: 100, boost: 1, night: false, skipFiller: false,
 }
 
 export function sanitizePlayer(r: Record<string, any>): PlayerPrefs {
@@ -59,6 +61,8 @@ export function sanitizePlayer(r: Record<string, any>): PlayerPrefs {
     askScoreAt: pick(r.askScoreAt, [85, 90, 95, 100] as const, d.askScoreAt),
     brightness: n(r.brightness, 50, 150, 100), contrast: n(r.contrast, 50, 150, 100), saturation: n(r.saturation, 0, 200, 100),
     boost: pick(r.boost, [1, 1.5, 2] as const, 1),
+    night: !!r.night,
+    skipFiller: !!r.skipFiller,
   }
 }
 
@@ -107,6 +111,7 @@ export function closePlayer() {
 /** What the viewer picked for one show, remembered across episodes and restarts. */
 export interface ShowPrefs {
   sub?: string // subtitle label, or 'off'
+  sub2?: string // second subtitle label, or 'off'
   subDelay?: number // seconds
   audio?: string // audio track label
   quality?: string // picture size label such as '720p', or 'Auto'

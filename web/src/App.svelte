@@ -24,6 +24,8 @@
   import Player from './lib/Player.svelte'
   import Toasts from './lib/Toasts.svelte'
   import Welcome from './lib/Welcome.svelte'
+  import UpdateNotice from './lib/UpdateNotice.svelte'
+  import ProfileLock from './lib/ProfileLock.svelte'
   import ConfirmDialog from './lib/ConfirmDialog.svelte'
   import { confirmState } from './lib/confirm.svelte'
   import { nav, pages, go, back, ahead, search, current, canBack, canAhead, type PageId } from './lib/nav.svelte'
@@ -197,8 +199,10 @@
   <ContextMenu />
   <HoverTip />
   <Welcome />
+  <UpdateNotice />
   <Toasts />
   <ConfirmDialog />
+  <ProfileLock />
 </div>
 
 <style>

@@ -4,13 +4,16 @@
   import Icon from './Icon.svelte'
   import { player, playerPrefs, savePlayerPrefs, playerDefaults, SUB_FONTS, getShowPrefs, setShowPrefs, type ShowPrefs } from './playerstate.svelte'
   import { matchLabel, stepVolume, countdownStep, shouldReconnect, showKey, audioLabels, pickAudio, STALL_MS } from './playerlogic'
+  import { NIGHT, nightRoute, canRouteSound, type NightNode } from './nightgraph'
+  import { tagFor, fillerNumbers, nextUnskipped, type EpisodeFlag } from './fillerlogic'
+  import { loadFillers } from './fillers'
   import { logPlayed } from './activity.svelte'
   import { prepareEpisode, rememberStream, forgetStreams, markWatched, playExternal, type PVideo, type Ctx } from './playback.svelte'
   import { stream, streamKind, absolutize } from './stream'
   import { rating } from './rating.svelte'
   import { media, isMedia } from './media'
-  import { activeAt, cleanCueText, labelMatches, parseCues, sniffFormat, type Cue } from './subs'
-  import { clock, errText } from './util'
+  import { activeAt, cleanCueText, hlsSubSegments, labelMatches, parseCues, shiftCues, sniffFormat, vttTimestampOffset, type Cue } from './subs'
+  import { clock, errText, chapterNumber } from './util'
   import { data } from './data.svelte'
   import { touch } from './recent.svelte'
   import { record } from './history.svelte'
@@ -27,7 +30,12 @@
   const chapters = $derived(ctx.chapters)
   let index = $state(untrack(() => player.ctx?.index ?? 0))
   const chapter = $derived(chapters[index])
-  const hasNext = $derived(index > 0 && !player.local)
+  // filler labels (anime with a MyAnimeList id) and the next episode, which skips filler when that's on
+  let fillers = $state<EpisodeFlag[]>([])
+  const chapterNums = $derived(chapters.map((c, i) => chapterNumber(c, i, chapters.length)))
+  const chapterTags = $derived(chapterNums.map((n) => tagFor(fillers, n)))
+  const nextIdx = $derived(player.local ? -1 : nextUnskipped(index, chapterNums, playerPrefs.skipFiller, fillerNumbers(fillers)))
+  const hasNext = $derived(nextIdx >= 0)
   const hasPrev = $derived(index < chapters.length - 1 && !player.local)
 
   // ---- elements and engines (not reactive) ----
@@ -73,6 +81,9 @@
   let stallTimer: number | undefined
   let stallRetries = 0
   let subWant: string | undefined // subtitle choice to restore when the next stream attaches ('off', a label, or undefined for the default)
+  let sub2Want: string | undefined // the same for the second subtitle
+  let sub2Pending: string | undefined // a remembered second subtitle that an HLS stream lists only after it loads
+  const currentSub2Label = () => (sub2Id === 'off' ? 'off' : (tracks.find((t) => t.id === sub2Id)?.label ?? 'off'))
   let embeddedWant: string | undefined // a label to find among the stream's own subtitle tracks once they are listed
   let advanced = false // this episode was reached by going to the next one (used before the previous one counts as watched)
   let shown = { name: '', url: '', number: 0 } // the episode on screen, so progress is saved against the right one
@@ -81,6 +92,8 @@
   let startOverTimer: number | undefined
   let boostGain: GainNode | null = null
   let boostCtx: AudioContext | null = null
+  // the video's sound source and the night chain, built once per element with the context above
+  let graphNodes: { src: MediaElementAudioSourceNode; voice: BiquadFilterNode; comp: DynamicsCompressorNode; makeup: GainNode } | null = null
   const showPrefs = (): ShowPrefs => getShowPrefs(showKey(ctx.media?.id, ctx.title))
   const rememberShow = (patch: ShowPrefs) => setShowPrefs(showKey(ctx.media?.id, ctx.title), patch)
   const currentSubLabel = () => (subId === 'off' ? 'off' : (tracks.find((t) => t.id === subId)?.label ?? 'off'))
@@ -104,6 +117,13 @@
   let cues: Cue[] = []
   let subRaf = 0
   let subToken = 0
+  // second subtitle, shown at the top. Styled (ASS) tracks are drawn on the picture, so they stay single.
+  let sub2Id = $state('off')
+  let subHtml2 = $state<string[]>([])
+  let cues2: Cue[] = []
+  let subRaf2 = 0
+  let sub2Token = 0
+  let subAss = $state(false)
 
   const cur = $derived(videos[vIdx])
   const remaining = $derived(Math.max(0, duration - time))
@@ -128,6 +148,7 @@
     cancelUpNext()
     time = 0; duration = 0; bufferedTo = 0; playing = false; buffering = true
     tracks = []; subId = 'off'; subHtml = []; cues = []; levels = []; audio = []; level = -1
+    clearSub2(); sub2Pending = undefined; subAss = false
     subDelay = showPrefs().subDelay ?? 0
     startOverAt = null; clearTimeout(startOverTimer); stallRetries = 0; disarmStall()
     watchedMarked = false
@@ -139,16 +160,19 @@
       if (my !== token) return
       fromSaved = !!prep.cached; remembered = false
       videos = prep.videos; vIdx = prep.pick; number = prep.number; key = prep.key; via = prep.via
+      // the episode that was on screen before this one. Filler skipped on the way is never on screen, so it is never marked.
+      const leftNumber = shown.number
       shown = { name: chapters[i]?.name ?? '', url: chapters[i]?.url ?? '', number: prep.number }
       // only when this episode was reached by going forward is the one before it done (so jumping ahead in the list doesn't mark a run of episodes watched)
       const reachedByNext = advanced
       advanced = false
-      if (prep.number > 1 && reachedByNext) markWatched(ctx, Math.ceil(prep.number) - 1)
+      if (reachedByNext && leftNumber > 0 && leftNumber < prep.number) markWatched(ctx, Math.floor(leftNumber))
       skips = []; skipsRequested = false; skippedAuto.clear()
       applySourceSkips()
       resumeAt = await api.resumeGet(key).catch(() => 0)
       if (resumeAt > 5) offerAt = resumeAt
       subWant = showPrefs().sub
+      sub2Want = showPrefs().sub2
       skipLoad = !player.local && (await api.settingGet('skip_load').catch(() => null)) === '1'
       if (skipLoad) {
         // the opening and ending must be known before the stream starts, or they'd already be downloading
@@ -281,6 +305,8 @@
     const want = subWant
     subWant = undefined
     setupSubs(v, want, convSubs)
+    applySub2Want(sub2Want)
+    sub2Want = undefined
     if (pendingSubs) {
       const chosen = subToken
       pendingSubs().then((list) => {
@@ -297,6 +323,11 @@
         if (Hls.isSupported()) {
           hls = new Hls({ startPosition: resumeAt > 5 ? resumeAt : -1, ...HLS_BUFFER, loader: (converted ? Hls.DefaultConfig.loader : proxiedLoader(Hls, headers)) as any, enableWorker: true })
           let retries = 0
+          hlsStart = 0
+          hls.on(Hls.Events.INIT_PTS_FOUND, (_e: unknown, d: any) => {
+            const p = d?.initPTS
+            if (d?.id === 'main' && p) hlsStart = typeof p === 'number' ? p / (d.timescale || 90000) : p.baseTime / p.timescale
+          })
           hls.on(Hls.Events.MANIFEST_PARSED, () => {
             const heights = hls.levels.map((l: any, i: number) => ({ i, h: l.height || 0, b: l.bitrate || 0 }))
             levels = heights.sort((a: any, b: any) => b.h - a.h || b.b - a.b).map((x: any) => ({ id: x.i, label: x.h ? `${x.h}p` : `${Math.round(x.b / 1000)} kbps` }))
@@ -311,12 +342,13 @@
             applyAudioPref()
           })
           hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
-            const embedded = hls.subtitleTracks.map((t: any, i: number): SubTrack => ({ id: 'hls' + i, label: t.name || t.lang || `Subtitles ${i + 1}`, kind: 'hls', idx: i }))
+            const embedded = hls.subtitleTracks.map((t: any, i: number): SubTrack => ({ id: 'hls' + i, label: t.name || t.lang || `Subtitles ${i + 1}`, kind: 'hls', idx: i, url: t.url }))
             tracks = [...tracks.filter((t) => t.kind !== 'hls'), ...embedded]
             const want = embeddedWant
             embeddedWant = undefined
             const hit = want && want !== 'off' && subId === 'off' ? matchLabel(embedded.map((t: SubTrack) => t.label), want) : -1
             if (hit >= 0) selectSub(embedded[hit].id)
+            if (sub2Pending !== undefined) applySub2Want(sub2Pending)
           })
           hls.on(Hls.Events.ERROR, (_e: unknown, d: any) => {
             if (!d.fatal) return
@@ -466,6 +498,8 @@
   async function selectSub(id: string) {
     const my = ++subToken
     subId = id
+    subAss = false
+    if (id === sub2Id) clearSub2() // the same track can't be both, so the second one lets go
     subHtml = []
     cues = []
     clearTimeout(subRaf)
@@ -492,10 +526,12 @@
         })
         return
       }
-      const text = t.text ?? (await (await fetch(t.local || videos[vIdx].local ? t.url! : stream(t.url!, videos[vIdx].headers))).text())
+      const text = await subText(t)
       if (my !== subToken) return
       const fmt = sniffFormat(text, t.url ?? '')
       if (fmt === 'ass') {
+        subAss = true
+        clearSub2()
         const { default: JASSUB } = await import('jassub')
         if (my !== subToken || !el) return
         jassub = new JASSUB({ video: el, subContent: text, timeOffset: -subDelay, queryFonts: false } as any)
@@ -519,6 +555,100 @@
       await new Promise((r) => setTimeout(r, 100))
     }
     return undefined
+  }
+
+  /** The text of a subtitle track: read from the list when it was already loaded, otherwise fetched through Koma. */
+  async function subText(t: SubTrack): Promise<string> {
+    if (t.text != null) return t.text
+    const local = t.local || videos[vIdx].local
+    return (await (await fetch(local ? t.url! : stream(t.url!, videos[vIdx].headers))).text())
+  }
+
+  // the stream's own first timestamp in seconds, which hls.js takes off the video and first subtitle
+  let hlsStart = 0
+
+  /** Every cue of an HLS subtitle track, read segment by segment so it can be shown next to the first track. */
+  async function hlsCues(t: SubTrack): Promise<Cue[]> {
+    if (!t.url) return []
+    const headers = videos[vIdx].headers
+    const list = await (await fetch(stream(t.url, headers))).text()
+    const parts = await Promise.all(hlsSubSegments(list, t.url).map(async (u) => {
+      const txt = await (await fetch(stream(u, headers))).text()
+      return shiftCues(parseCues(txt), vttTimestampOffset(txt, hlsStart))
+    }))
+    // a line that spans two segments is written in both: show it once
+    const seen = new Set<string>()
+    return parts.flat().filter((c) => { const k = `${c.start}|${c.end}|${c.html}`; if (seen.has(k)) return false; seen.add(k); return true }).sort((a, b) => a.start - b.start)
+  }
+
+  function clearSub2() {
+    sub2Token++
+    clearTimeout(subRaf2)
+    sub2Id = 'off'
+    subHtml2 = []
+    cues2 = []
+  }
+
+  /** Picks the second subtitle. It can't be the first track, and styled (ASS) tracks never show as a second one. */
+  async function selectSub2(id: string) {
+    const my = ++sub2Token
+    clearTimeout(subRaf2)
+    subHtml2 = []
+    cues2 = []
+    sub2Id = id
+    if (id === 'off') return
+    if (subAss) { sub2Id = 'off'; toast('Styled subtitles stay single. Turn them off to use two.', 'info', 4000); return }
+    const t = tracks.find((x) => x.id === id)
+    if (!t || id === subId) { sub2Id = 'off'; return }
+    try {
+      const found = t.kind === 'hls' ? await hlsCues(t) : null
+      if (found) {
+        if (my === sub2Token) cues2 = found
+      } else {
+        const text = await subText(t)
+        if (my !== sub2Token) return
+        if (sniffFormat(text, t.url ?? '') === 'ass') {
+          sub2Id = 'off'
+          toast('That one is a styled (ASS) track, so it can only be the first subtitle.', 'info', 5000)
+          return
+        }
+        cues2 = parseCues(text)
+      }
+      if (my !== sub2Token) return
+      if (cues2.length === 0) throw new Error('no cues')
+      loopSubs2()
+    } catch (e) {
+      if (my === sub2Token) { sub2Id = 'off'; toast(`Couldn’t load that second subtitle: ${errText(e)}`, 'error', 5000) }
+    }
+  }
+
+  /** Keeps the second subtitle's lines in step with the picture, the same way the first one is. */
+  function loopSubs2() {
+    clearTimeout(subRaf2)
+    const tick = () => {
+      const a = el && cues2.length ? activeAt(cues2, el.currentTime - subDelay).map((c) => c.html) : []
+      if (a.join('|') !== subHtml2.join('|')) subHtml2 = a
+      subRaf2 = window.setTimeout(tick, 100)
+    }
+    tick()
+  }
+
+  /** The second subtitle from the viewer's remembered choice, if this stream has it. HLS tracks may only be listed later. */
+  function applySub2Want(want: string | undefined) {
+    sub2Pending = undefined
+    if (want === undefined || want === 'off') return
+    const cands = tracks.filter((t) => t.id !== subId)
+    const hit = matchLabel(cands.map((t) => t.label), want)
+    if (hit >= 0) selectSub2(cands[hit].id)
+    else sub2Pending = want
+  }
+
+  /** A second-subtitle choice made by hand. Remembered for this show, except files picked for one episode. */
+  function chooseSub2(id: string) {
+    selectSub2(id)
+    const t = tracks.find((x) => x.id === id)
+    if (t?.kind === 'file') return
+    rememberShow({ sub2: id === 'off' || !t ? 'off' : t.label })
   }
 
   /** A choice the viewer makes by hand. Remembered for this show, except files they picked for one episode. */
@@ -576,33 +706,81 @@
   // playerPrefs is the only place volume and mute live. The <video> element is written from it, never read back.
   function applyAudio() {
     if (!el) return
+    if (!boostGain && (playerPrefs.boost > 1 || playerPrefs.night)) {
+      // 'wait' and 'skip' leave the pref alone and the sound untouched; only a browser refusal turns the feature off
+      if (ensureGraph() === 'fail') {
+        if (playerPrefs.boost > 1) { playerPrefs.boost = 1; toast('Couldn’t turn on the boost for this video.', 'error', 4000) }
+        if (playerPrefs.night) { playerPrefs.night = false; toast('Night mode isn’t available for this video.', 'error', 4000) }
+        savePlayerPrefs()
+      }
+    }
     if (boostGain) {
-      // boost goes through Web Audio: the element stays at full and the gain does the level and the mute
+      // boost and night go through Web Audio: the element stays at full and the gain does the level and the mute
       el.volume = 1
       el.muted = false
       boostGain.gain.value = (playerPrefs.muted ? 0 : playerPrefs.volume) * playerPrefs.boost
+      routeSound()
     } else {
       el.volume = playerPrefs.volume
       el.muted = playerPrefs.muted
-      if (playerPrefs.boost > 1) enableBoost()
     }
   }
-  /** Adds a gain stage after the video's sound, so volume can go past the normal top. Created once per video element. */
-  function enableBoost() {
-    if (!el || boostGain) return
+  /** Whether this element's sound can go through Web Audio at all. Cross-origin sound without CORS would come out silent. */
+  function canRoute(): boolean {
+    return !!el && canRouteSound(el.crossOrigin, !!hls || !!dash)
+  }
+  /**
+   * Builds the Web Audio chain once per video element, the first time boost or night mode needs it. 'wait' while the
+   * audio context is still locked (it starts once the page gets a click), 'skip' when the sound can't be read,
+   * 'fail' when the browser refuses. The element is only handed over once the context is running, so it is never silent.
+   */
+  function ensureGraph(): 'ok' | 'wait' | 'skip' | 'fail' {
+    if (boostGain) return 'ok'
+    if (!el || !canRoute()) return 'skip'
     try {
-      const AC = window.AudioContext ?? (window as any).webkitAudioContext
-      boostCtx = new AC()
-      const source = boostCtx!.createMediaElementSource(el)
-      boostGain = boostCtx!.createGain()
-      source.connect(boostGain).connect(boostCtx!.destination)
-      void boostCtx!.resume().catch(() => {})
-      applyAudio()
+      if (!boostCtx) {
+        const AC = window.AudioContext ?? (window as any).webkitAudioContext
+        if (!AC) return 'fail'
+        boostCtx = new AC()
+      }
+      const c = boostCtx!
+      if (c.state !== 'running') {
+        void c.resume().then(() => applyAudio()).catch(() => {})
+        return 'wait'
+      }
+      const src = c.createMediaElementSource(el)
+      const voice = c.createBiquadFilter()
+      voice.type = 'peaking'; voice.frequency.value = NIGHT.voiceHz; voice.gain.value = NIGHT.voiceDb; voice.Q.value = NIGHT.voiceQ
+      const comp = c.createDynamicsCompressor()
+      comp.threshold.value = NIGHT.threshold; comp.knee.value = NIGHT.knee; comp.ratio.value = NIGHT.ratio
+      comp.attack.value = NIGHT.attack; comp.release.value = NIGHT.release
+      const makeup = c.createGain()
+      makeup.gain.value = NIGHT.makeup
+      boostGain = c.createGain()
+      boostGain.connect(c.destination)
+      graphNodes = { src, voice, comp, makeup }
+      routeSound()
+      return 'ok'
     } catch {
-      playerPrefs.boost = 1
-      savePlayerPrefs()
-      toast('Couldn’t turn on the boost for this video.', 'error', 4000)
+      return 'fail'
     }
+  }
+  /** Wires the chain: the video's sound through the night stages when night mode is on, then the boost gain, then the output. */
+  function routeSound() {
+    if (!boostGain || !graphNodes) return
+    const { src, voice, comp, makeup } = graphNodes
+    const byName: Record<NightNode, AudioNode> = { voice, comp, makeup }
+    src.disconnect(); voice.disconnect(); comp.disconnect(); makeup.disconnect()
+    let from: AudioNode = src
+    for (const n of nightRoute(playerPrefs.night)) { from.connect(byName[n]); from = byName[n] }
+    from.connect(boostGain)
+  }
+  /** The night mode switch in the settings menu. Turning it off puts the sound back exactly as it came. */
+  function setNight(on: boolean) {
+    playerPrefs.night = on
+    savePlayerPrefs()
+    if (on && !canRoute()) toast('Night mode can’t reach this stream’s sound, so it stays off for it.', 'info', 4000)
+    applyAudio()
   }
   // If the engine decoded no audio bytes after a few seconds of playback, say so: it separates "this stream has no usable audio" from "output is muted outside the app".
   let audioTimer = 0
@@ -772,6 +950,7 @@
   function retryAttach() {
     if (el && el.readyState > 0 && el.currentTime > 0) resumeAt = el.currentTime
     subWant = currentSubLabel()
+    sub2Want = currentSub2Label()
     const my = ++token
     attach(my)
   }
@@ -779,7 +958,8 @@
     const s = activeSkip
     if (s) { seekTo(s.end); say(skipLabel(s)) } else { seekBy(85) }
   }
-  const go = (d: number) => { const n = index + d; if (n >= 0 && n < chapters.length) { advanced = d === -1; index = n } }
+  // Next (d = -1) goes to nextIdx, which passes over filler when that's on. Previous always steps back one.
+  const go = (d: number) => { const n = d === -1 ? nextIdx : index + d; if (n >= 0 && n < chapters.length) { advanced = d === -1; index = n } }
 
   // Shortly before the episode ends (or its ending credits begin, when the source or AniSkip knows when), line up
   // the next one so it is ready the moment this one finishes.
@@ -790,10 +970,10 @@
     return ed.length ? Math.min(...ed) : duration
   })
   $effect(() => {
-    if (!duration || player.local || index <= 0 || warmedFor === index) return
+    if (!duration || player.local || nextIdx < 0 || warmedFor === index) return
     // also whenever the ending's skip button is up, in case the ending time wasn't known beforehand
     const inEnding = !!activeSkip && /ed/.test(activeSkip.kind)
-    if (inEnding || time >= Math.max(60, endsAt - WARM_LEAD)) { warmedFor = index; warmNext(ctx, index - 1) }
+    if (inEnding || time >= Math.max(60, endsAt - WARM_LEAD)) { warmedFor = index; warmNext(ctx, nextIdx) }
   })
 
   function cancelUpNext() { clearInterval(upNextTimer); upNextTimer = undefined; upNext = null }
@@ -1193,8 +1373,16 @@
         for (const a of ['play', 'pause', 'seekbackward', 'seekforward', 'nexttrack', 'previoustrack'] as const) navigator.mediaSession.setActionHandler(a, null)
       }
       boostCtx?.close().catch(() => {})
-      boostCtx = null; boostGain = null
+      boostCtx = null; boostGain = null; graphNodes = null
+      clearSub2()
     }
+  })
+
+  // filler and recap labels for this show, when it has a MyAnimeList id (downloads and local files have none)
+  $effect(() => {
+    const id = player.local ? null : ctx.malId
+    if (!id) { fillers = []; return }
+    loadFillers(id).then((f) => { if (ctx.malId === id) fillers = f })
   })
 
   $effect(() => { player.pip = pipOpen })
@@ -1241,6 +1429,11 @@
   <div class="subs" class:lifted={chrome || !playing} data-bg={playerPrefs.subBg} aria-live="off">
     {#each subHtml as h}<p>{@html h}</p>{/each}
   </div>
+  {#if subHtml2.length}
+    <div class="subs top" data-bg={playerPrefs.subBg} aria-live="off">
+      {#each subHtml2 as h}<p>{@html h}</p>{/each}
+    </div>
+  {/if}
 
   {#if osd}<div class="osd" role="status">{osd}</div>{/if}
 
@@ -1275,7 +1468,7 @@
   {#if nextCard}
     <div class="nextcard">
       <span class="dim">Up next</span>
-      <strong>{chapters[index - 1]?.name ?? 'Next episode'}</strong>
+      <strong>{chapters[nextIdx]?.name ?? 'Next episode'}</strong>
       <div class="row">
         <button class="btn primary" onclick={() => go(-1)}>Play now <Icon name="forward" size={16} /></button>
         <button class="btn ghost" onclick={() => (nextDismissed = true)} aria-label="Dismiss">Not now</button>
@@ -1378,6 +1571,17 @@
             <button class:on={playerPrefs.boost === v} onclick={() => { playerPrefs.boost = v as 1; savePlayerPrefs(); applyAudio() }}>{l}</button>
           {/each}
         </div>
+        <h4>Dialogue</h4>
+        <div class="seg2">
+          <button class:on={!playerPrefs.night} onclick={() => setNight(false)}>Off</button>
+          <button class:on={playerPrefs.night} onclick={() => setNight(true)}>Night mode</button>
+        </div>
+        <p class="note">Night mode evens out loud and quiet moments and lifts speech a little.</p>
+        {#if ctx.malId}
+          <h4>Episodes</h4>
+          <label class="check"><input type="checkbox" bind:checked={playerPrefs.skipFiller} onchange={savePlayerPrefs} /> Skip filler episodes</label>
+          <p class="note">Autoplay and Next pass over filler. AniList keeps one number, so watching the episode after a filler run counts the filler too.</p>
+        {/if}
         <h4>Picture</h4>
         <div class="seg2">
           <button class:on={playerPrefs.fit === 'contain'} onclick={() => { playerPrefs.fit = 'contain'; savePlayerPrefs() }}>Fit</button>
@@ -1400,6 +1604,18 @@
           {#each tracks as t}<li><button class:on={subId === t.id} onclick={() => chooseSub(t.id)}>{t.label}</button></li>{/each}
         </ul>
         <label class="file btn">Add a subtitle file…<input type="file" accept=".srt,.vtt,.ass,.ssa,text/*" onchange={addSubFile} hidden /></label>
+        {#if tracks.length > 1}
+          <h4>Second subtitle</h4>
+          {#if subAss}
+            <p class="note">Styled (ASS) subtitles stay single. Turn them off above to use two.</p>
+          {:else}
+            <ul>
+              <li><button class:on={sub2Id === 'off'} onclick={() => chooseSub2('off')}>Off</button></li>
+              {#each tracks.filter((t) => t.id !== subId) as t}<li><button class:on={sub2Id === t.id} onclick={() => chooseSub2(t.id)}>{t.label}</button></li>{/each}
+            </ul>
+            <p class="note">Shows at the top. Works with SRT, VTT and HLS text. Styled (ASS) tracks can only be the first one.</p>
+          {/if}
+        {/if}
         <h4>Timing</h4>
         <div class="row2">
           <button class="btn" onclick={() => nudgeDelay(-0.1)} title="Earlier (Z)">−0.1 s</button>
@@ -1429,7 +1645,7 @@
         <h4>Episodes</h4>
         <ul class="eps">
           {#each chapters as c, i (c.url + i)}
-            <li><button class:on={i === index} onclick={() => { index = i; menu = 'none' }}>{c.name}</button></li>
+            <li><button class:on={i === index} onclick={() => { index = i; menu = 'none' }}>{c.name}{#if chapterTags[i]}<span class="tag">{chapterTags[i]}</span>{/if}</button></li>
           {/each}
         </ul>
       {:else}
@@ -1459,6 +1675,7 @@
     transition: bottom 0.2s cubic-bezier(0.22, 1, 0.36, 1); z-index: 2;
   }
   .subs.lifted { bottom: calc(var(--sub-lift, 6%) + 76px); }
+  .subs.top { top: 56px; bottom: auto; }
   .subs p {
     margin: 0; text-align: center; font-family: var(--sub-font, var(--font-ui)); color: var(--sub-color, #fff); font-weight: var(--sub-weight, 600); line-height: 1.3; white-space: pre-wrap;
     font-size: calc(clamp(1.1rem, 2.5vw, 2.1rem) * var(--sub-size, 1)); padding: 0.05em 0.4em; max-width: 100%;
@@ -1558,6 +1775,9 @@
   .file { display: inline-flex; margin-top: var(--s2); cursor: pointer; }
   .note { color: var(--faint); font-size: 0.8rem; margin-top: var(--s2); }
   .eps { max-height: 360px; overflow-y: auto; }
+  .menu .tag { margin-left: var(--s2); font-size: 0.7rem; color: var(--dim); border: 1px solid var(--line); border-radius: 99px; padding: 0 6px; }
+  .check { display: flex; align-items: center; gap: var(--s2); font-size: 0.9rem; margin-top: var(--s2); }
+  .check input { accent-color: var(--accent); }
   dl { display: grid; grid-template-columns: auto 1fr; gap: 4px var(--s4); margin: 0; font-size: 0.88rem; }
   dt { font-family: var(--font-legend); color: var(--accent); white-space: nowrap; }
   dd { margin: 0; color: var(--dim); }

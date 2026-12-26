@@ -86,7 +86,7 @@ export interface Listing { url: string; entries: (IndexEntry & { installed: bool
 export interface Link { media_id: number; kind: string; source_id: string; url: string; title: string }
 export interface Download {
   id: number; media_id: number; kind: Kind; title: string; chapter: string; path: string
-  state: string; done: number; total: number; cover: string | null
+  state: string; done: number; total: number; cover: string | null; prio: number
 }
 
 // tracker
@@ -108,6 +108,8 @@ export const syncProgress = (mediaId: number, number: number, status?: string) =
   invoke<void>('sync_progress', { mediaId, number, status: status ?? null })
 export const skipTimes = (anilistId: number, malId: number | null, episode: number, length: number) =>
   invoke<Skip[]>('skip_times', { anilistId, malId, episode, length })
+/** Filler and recap flags for an anime's episodes, from its MyAnimeList id. Empty when unknown. */
+export const animeFillers = (malId: number) => invoke<{ number: number; filler: boolean; recap: boolean }[]>('anime_fillers', { malId })
 
 // sources
 export const repoList = () => invoke<string[]>('repo_list')
@@ -223,6 +225,16 @@ export const downloadStart = (req: DownloadRequest) => invoke<number>('download_
 export const downloadList = () => invoke<Download[]>('download_list')
 export const downloadCancel = (id: number) => invoke<void>('download_cancel', { id })
 export const downloadRemove = (id: number) => invoke<void>('download_remove', { id })
+export const downloadPause = (id: number) => invoke<void>('download_pause', { id })
+export const downloadResume = (id: number) => invoke<void>('download_resume', { id })
+export const downloadRetry = (id: number) => invoke<void>('download_retry', { id })
+export const downloadTop = (id: number) => invoke<void>('download_top', { id })
+export const downloadPauseAll = () => invoke<void>('download_pause_all')
+export const downloadResumeAll = () => invoke<void>('download_resume_all')
+export const downloadConcurrency = () => invoke<number>('download_concurrency')
+export const downloadSetConcurrency = (n: number) => invoke<number>('download_set_concurrency', { n })
+/** The torrent link behind a download, or null for a direct link. */
+export const downloadMagnet = (id: number) => invoke<string | null>('download_magnet', { id })
 export const downloadSubs = (id: number) => invoke<{ label: string; path: string }[]>('download_subs', { id })
 export const transcodeOpen = (url: string, headers: [string, string][]) =>
   invoke<{ playlist: string; subs: { label: string; path: string }[] } | null>('transcode_open', { url, headers })

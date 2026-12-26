@@ -18,7 +18,9 @@
   import { listen } from '@tauri-apps/api/event'
   import { errText } from './util'
   import SourceSettings from './SourceSettings.svelte'
+  import ProfileSettings from './ProfileSettings.svelte'
   import { playerPrefs, savePlayerPrefs } from './playerstate.svelte'
+  import { backupList, backupExport, backupPreview, backupRestore, backupOpenFolder, backupRestart, applyLocal, bytesText, countsText, updateStatus, openExternal, type BackupFile, type Preview, type UpdateStatus } from './backup'
 
   type Tab = 'look' | 'player' | 'keys' | 'accounts' | 'sources' | 'content' | 'cards' | 'playback' | 'storage' | 'about'
   const tabs: [Tab, string][] = [
@@ -36,6 +38,7 @@
     { tab: 'keys', label: 'Keyboard shortcuts', words: 'keys bind rebind keyboard' },
     { tab: 'keys', label: 'Game controller', words: 'gamepad controller pad joystick' },
     { tab: 'accounts', label: 'AniList account', words: 'sign in login anilist' },
+    { tab: 'accounts', label: 'Profiles', words: 'profile pin lock kids family user switch' },
     { tab: 'sources', label: 'Sources and repos', words: 'extensions repo source install' },
     { tab: 'content', label: 'Home recommendations', words: 'recommendations reco shelf home' },
     { tab: 'content', label: 'Hidden shelves', words: 'hide shelf show again' },
@@ -53,6 +56,8 @@
     { tab: 'playback', label: 'Touchpad swipe', words: 'swipe touchpad back forward navigation' },
     { tab: 'storage', label: 'Downloads folder', words: 'download folder storage disk' },
     { tab: 'storage', label: 'App data', words: 'data reset clear storage' },
+    { tab: 'storage', label: 'Backup and restore', words: 'backup restore export import save move new pc copy' },
+    { tab: 'about', label: 'Update notice', words: 'update version new release notice check' },
     { tab: 'about', label: 'About Koma', words: 'version update info' },
   ]
   const tabName = (id: Tab) => tabs.find(([t]) => t === id)?.[1] ?? ''
@@ -74,6 +79,57 @@
     try { Object.assign(prefs, sanitize(JSON.parse(themeText))); save(); themePaste = false; themeText = ''; toast('Theme applied.', 'info') } catch { toast('That isn’t a theme.', 'error') }
   }
   const set = <K extends keyof Prefs>(k: K, v: Prefs[K]) => { prefs[k] = v; save() }
+
+  // ---- backup and restore ----
+  let backups = $state<BackupFile[]>([])
+  let backupBusy = $state(false)
+  let picked = $state<{ file: BackupFile; preview: Preview } | null>(null)
+  let updateInfo = $state<UpdateStatus | null>(null)
+  let updateOn = $state(true)
+  async function loadBackups() {
+    try { backups = await backupList() } catch (e) { toast(errText(e), 'error') }
+  }
+  $effect(() => {
+    loadBackups()
+    updateStatus().then((s) => (updateInfo = s)).catch(() => {})
+    api.settingGet('update_check').then((v) => (updateOn = v !== '0')).catch(() => {})
+  })
+  async function makeBackup() {
+    backupBusy = true
+    try {
+      const f = await backupExport()
+      toast(`Backup saved as ${f.name}`, 'ok', 6000)
+      await loadBackups()
+    } catch (e) { toast(`Couldn’t make a backup. ${errText(e)}`, 'error', 8000) } finally { backupBusy = false }
+  }
+  async function pickBackup(file: BackupFile) {
+    try { picked = { file, preview: await backupPreview(file.name) } } catch (e) { toast(errText(e), 'error', 8000) }
+  }
+  async function restoreBackup(mode: 'merge' | 'replace') {
+    if (!picked) return
+    const replace = mode === 'replace'
+    const ok = await askConfirm(
+      replace
+        ? 'Replace your data with this backup? Koma saves a copy of what you have now first, then restarts.'
+        : 'Merge this backup into your data? New things get added and matching items take the backup’s copy. Koma saves a copy of what you have now first, then restarts.',
+      replace ? 'Replace' : 'Merge',
+    )
+    if (!ok) return
+    backupBusy = true
+    try {
+      const out = await backupRestore(picked.file.name, mode)
+      applyLocal(out.local, replace)
+      toast('Backup restored. Koma is restarting.', 'ok', 6000)
+      await backupRestart()
+    } catch (e) {
+      toast(errText(e), 'error', 9000)
+      backupBusy = false
+    }
+  }
+  async function setUpdateCheck(on: boolean) {
+    updateOn = on
+    await api.settingSet('update_check', on ? '1' : '0').catch(() => toast('Couldn’t save that.', 'error'))
+  }
 
   // ---- sources ----
   let repos = $state<string[]>([])
@@ -354,6 +410,7 @@
         {/if}
       </div>
       {#if session.error}<p class="err selectable">{session.error}</p>{/if}
+      <ProfileSettings />
     </section>
   {:else if tab === 'sources'}
     <section class="narrow">
@@ -604,11 +661,49 @@
       <p class="dim small">Changing it only affects new downloads. Existing ones stay where they are.</p>
       <h3>App data</h3>
       <button class="btn" onclick={() => api.openFolder('data')}><Icon name="folder" size={16} /> Open app data folder</button>
+      <h3>Backup</h3>
+      <p class="dim small">One file with your settings, sources, watch list, diary, lists and resume points. Your AniList sign-in, saved passwords and cached data never go in. Add-on links do, and some carry a debrid key, so keep the file to yourself.</p>
+      <div class="acts">
+        <button class="btn" onclick={makeBackup} disabled={backupBusy}>Make a backup</button>
+        <button class="btn" onclick={() => backupOpenFolder()}><Icon name="folder" size={16} /> Open backups folder</button>
+      </div>
+      {#if backups.length}
+        <ul class="repos">
+          {#each backups as b (b.name)}
+            <li>
+              <span class="grow">{b.safety ? 'Copy from before a restore' : 'Backup'}, {new Date(b.modified * 1000).toLocaleString()}, {bytesText(b.bytes)}</span>
+              <button class="btn" onclick={() => pickBackup(b)} disabled={backupBusy}>Restore</button>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="dim small">No backups yet.</p>
+      {/if}
+      {#if picked}
+        <div class="card">
+          <div class="grow">
+            <strong>{picked.file.name}</strong>
+            <small class="dim">Made {new Date(picked.preview.created * 1000).toLocaleString()} with Koma {picked.preview.app_version}. Holds {countsText(picked.preview.counts)}.</small>
+            <small class="dim">Merge keeps what you have and adds what's missing. Replace swaps your data for the backup's.</small>
+          </div>
+          <div class="acts">
+            <button class="btn" onclick={() => restoreBackup('merge')} disabled={backupBusy}>Merge</button>
+            <button class="btn" onclick={() => restoreBackup('replace')} disabled={backupBusy}>Replace</button>
+            <button class="btn" onclick={() => (picked = null)} disabled={backupBusy}>Cancel</button>
+          </div>
+        </div>
+      {/if}
     </section>
   {:else}
     <section class="narrow">
       <h3>About</h3>
       <p>Koma is a player and reader with AniList tracking. It includes no content and links to none.</p>
+      <h3>Updates</h3>
+      <p class="dim small">You're on Koma {updateInfo?.current ?? ''}. Koma checks GitHub once a day and shows a quiet line when a newer release is out. It never downloads anything and sends nothing about you.</p>
+      {#if updateInfo?.newer && updateInfo.latest}
+        <p class="small">Koma {updateInfo.latest.version} is out. <button class="btn" onclick={() => openExternal(updateInfo?.latest?.url ?? '')}>See what's new</button></p>
+      {/if}
+      <label class="row"><span>Tell me when a new version is out</span><input type="checkbox" checked={updateOn} onchange={(e) => setUpdateCheck(e.currentTarget.checked)} /></label>
       <p class="dim small">You choose and install sources yourself and are responsible for what they show. Koma reads from AniList, AniSkip and the sources you add, and nothing else.</p>
     </section>
   {/if}

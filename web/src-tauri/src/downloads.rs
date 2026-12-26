@@ -1,21 +1,84 @@
 //! Offline downloads: manga pages as image files, episodes as video files.
+//!
+//! Downloads go through a queue. At most `limit` run at once (default 2). The rest wait as "queued",
+//! or "paused" when the user holds them. A download that was running when the app closed comes back as
+//! queued at the next start. Direct video links resume from the bytes already on disk when the server
+//! allows it. Everything else starts clean, and a file is only marked done once it's complete.
 use crate::sources::{Registry, source};
 use koma_store::{DownloadRow, Store};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::AsyncWriteExt;
 
+pub const DEFAULT_LIMIT: usize = 2;
+pub const MAX_LIMIT: usize = 8;
+const PAUSED: &str = "paused";
+const CANCELLED: &str = "cancelled";
+
+const RUN: u8 = 0;
+const PAUSE: u8 = 1;
+const CANCEL: u8 = 2;
+
+/// What a running download has been asked to do. A cancel wins over a pause.
 #[derive(Default)]
-pub struct Jobs {
-    cancel: Mutex<HashMap<i64, Arc<AtomicBool>>>,
+pub struct Ctl(AtomicU8);
+
+impl Ctl {
+    fn request(&self, to: u8) {
+        self.0.fetch_max(to, Ordering::Relaxed);
+    }
+
+    fn stopping(&self) -> bool {
+        self.0.load(Ordering::Relaxed) != RUN
+    }
+
+    /// Ok while the download may keep going. Otherwise the error the download stops with.
+    fn check(&self) -> Result<(), String> {
+        match self.0.load(Ordering::Relaxed) {
+            RUN => Ok(()),
+            PAUSE => Err(PAUSED.into()),
+            _ => Err(CANCELLED.into()),
+        }
+    }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Default)]
+pub struct Jobs {
+    running: Mutex<HashMap<i64, Arc<Ctl>>>,
+    /// 0 until the user sets it; then the default applies.
+    limit: AtomicUsize,
+}
+
+impl Jobs {
+    fn limit(&self) -> usize {
+        match self.limit.load(Ordering::Relaxed) {
+            0 => DEFAULT_LIMIT,
+            n => n,
+        }
+    }
+
+    fn stopping(&self, id: i64) -> bool {
+        self.running.lock().unwrap().get(&id).is_some_and(|c| c.stopping())
+    }
+
+    /// Tells a running download to stop. False when it isn't running.
+    fn signal(&self, id: i64, to: u8) -> bool {
+        match self.running.lock().unwrap().get(&id) {
+            Some(c) => {
+                c.request(to);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone)]
 pub struct DownloadRequest {
     pub media_id: u64,
     pub kind: String,
@@ -33,6 +96,52 @@ pub struct DownloadRequest {
     /// Words that identify the subtitle languages to keep (lowercase). Empty keeps none.
     #[serde(default)]
     pub sub_words: Vec<String>,
+}
+
+/// Queue details kept beside a download: its torrent link (for copying), and the direct link and size
+/// of a partial file so a paused or interrupted download can pick up where it stopped.
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+struct Meta {
+    magnet: String,
+    url: String,
+    bytes: u64,
+}
+
+/// A user's request on one download. `after_action` decides what state it leads to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Pause,
+    Resume,
+    Retry,
+}
+
+/// The state a download moves to on an action, or None when the action doesn't apply.
+pub fn after_action(state: &str, action: Action) -> Option<&'static str> {
+    match (action, state) {
+        (Action::Pause, "queued" | "downloading") => Some("paused"),
+        (Action::Resume, "paused") => Some("queued"),
+        (Action::Retry, s) if s.starts_with("failed") => Some("queued"),
+        _ => None,
+    }
+}
+
+/// The downloads to start now: queued ones, in queue order, that aren't running, up to the free slots.
+pub fn plan_starts(rows: &[DownloadRow], running: &[i64], limit: usize) -> Vec<i64> {
+    let free = limit.saturating_sub(running.len());
+    let mut waiting: Vec<&DownloadRow> = rows.iter().filter(|r| r.state == "queued" && !running.contains(&r.id)).collect();
+    waiting.sort_by_key(|r| (r.prio, r.id));
+    waiting.into_iter().take(free).map(|r| r.id).collect()
+}
+
+/// The queue order that puts a download first.
+pub fn top_prio(rows: &[DownloadRow]) -> i64 {
+    rows.iter().map(|r| r.prio).min().unwrap_or(0) - 1
+}
+
+/// The total from a Content-Range header value such as `bytes 100-199/1000`.
+pub fn parse_content_range_total(value: &str) -> Option<u64> {
+    value.rsplit('/').next()?.trim().parse().ok()
 }
 
 pub fn safe_name(s: &str) -> String {
@@ -101,7 +210,7 @@ async fn ffmpeg_copy(
     ff: &Path,
     file: &Path,
     v: &koma_core::Video,
-    cancel: &AtomicBool,
+    ctl: &Ctl,
 ) -> Result<(), String> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut cmd = tokio::process::Command::new(ff);
@@ -136,7 +245,7 @@ async fn ffmpeg_copy(
             },
             e = err.next_line() => if let Ok(Some(e)) = e { last_err = e; },
             _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {
-                if cancel.load(Ordering::Relaxed) { let _ = child.kill().await; return Err("cancelled".into()); }
+                if let Err(e) = ctl.check() { let _ = child.kill().await; return Err(e); }
             }
         }
     }
@@ -153,7 +262,7 @@ async fn hls_to_file(
     id: i64,
     file: &Path,
     v: &koma_core::Video,
-    cancel: &AtomicBool,
+    ctl: &Ctl,
 ) -> Result<(), String> {
     let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
     let get = |url: String| {
@@ -201,9 +310,7 @@ async fn hls_to_file(
     let db = app.state::<Store>();
     let mut f = tokio::fs::File::create(file).await.map_err(|e| e.to_string())?;
     for (i, p) in parts.into_iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
+        ctl.check()?;
         let mut last = String::new();
         let mut ok = None;
         for _ in 0..3 {
@@ -224,8 +331,22 @@ fn emit(app: &AppHandle) {
 }
 
 fn set_state(app: &AppHandle, db: &Store, id: i64, state: &str, done: u32, total: u32) {
+    // a download that is pausing or being cancelled keeps the state it was given, not "downloading"
+    if state == "downloading" && app.state::<Jobs>().stopping(id) {
+        return;
+    }
     let _ = db.update_download(id, state, done, total);
     emit(app);
+}
+
+fn read_meta(db: &Store, id: i64) -> (String, Meta) {
+    let (req, meta) = db.download_meta(id).unwrap_or_default();
+    (req, serde_json::from_str(&meta).unwrap_or_default())
+}
+
+fn write_meta(db: &Store, id: i64, meta: &Meta) {
+    let req = db.download_meta(id).map(|(r, _)| r).unwrap_or_default();
+    let _ = db.set_download_meta(id, &req, &serde_json::to_string(meta).unwrap_or_default());
 }
 
 async fn get_images(
@@ -233,7 +354,7 @@ async fn get_images(
     id: i64,
     dir: &Path,
     pages: Vec<koma_core::PageImage>,
-    cancel: &AtomicBool,
+    ctl: &Ctl,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let http = reqwest::Client::builder()
@@ -242,9 +363,16 @@ async fn get_images(
         .map_err(|e| e.to_string())?;
     let total = pages.len() as u32;
     let db = app.state::<Store>();
+    // pages saved by an earlier try are kept; each page is written under a .part name and renamed when whole
+    let saved: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
     for (i, p) in pages.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
+        ctl.check()?;
+        let stem = format!("{:03}.", i + 1);
+        if saved.iter().any(|n| n.starts_with(&stem) && !n.ends_with(".part")) {
+            set_state(app, &db, id, "downloading", i as u32 + 1, total);
+            continue;
         }
         // a manga-engine page comes as an engine address and is fetched with the engine's credentials
         let sent = if koma_engine::engine::is_engine_url(&p.url) {
@@ -263,11 +391,43 @@ async fn get_images(
             .bytes()
             .await
             .map_err(|e| e.to_string())?;
-        let name = format!("{:03}.{}", i + 1, ext_of(&p.url, &bytes));
-        std::fs::write(dir.join(name), &bytes).map_err(|e| e.to_string())?;
+        let name = format!("{stem}{}", ext_of(&p.url, &bytes));
+        let tmp = dir.join(format!("{name}.part"));
+        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, dir.join(&name)).map_err(|e| e.to_string())?;
         set_state(app, &db, id, "downloading", i as u32 + 1, total);
     }
+    // leftovers from a save that was cut off
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".part") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
     Ok(())
+}
+
+async fn open_stream(http: &reqwest::Client, v: &koma_core::Video, from: u64) -> Result<reqwest::Response, String> {
+    let mut req = http.get(&v.url);
+    for (k, val) in &v.headers {
+        req = req.header(k, val);
+    }
+    if from > 0 {
+        req = req.header("Range", format!("bytes={from}-"));
+    }
+    req.send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())
+}
+
+/// Opens a direct stream from `have` bytes in when the server honours the range and the size matches the
+/// earlier try. Anything else starts from the beginning. Returns the response and the byte it starts at.
+async fn start_stream(http: &reqwest::Client, v: &koma_core::Video, have: u64, expect: u64) -> Result<(reqwest::Response, u64), String> {
+    if have > 0
+        && let Ok(r) = open_stream(http, v, have).await
+        && r.status().as_u16() == 206
+        && r.headers().get("content-range").and_then(|c| c.to_str().ok()).and_then(parse_content_range_total) == Some(expect)
+    {
+        return Ok((r, have));
+    }
+    Ok((open_stream(http, v, 0).await?, 0))
 }
 
 async fn get_video(
@@ -275,7 +435,7 @@ async fn get_video(
     id: i64,
     file: &Path,
     v: &koma_core::Video,
-    cancel: &AtomicBool,
+    ctl: &Ctl,
 ) -> Result<(), String> {
     let db = app.state::<Store>();
     let mut v = v.clone();
@@ -290,34 +450,34 @@ async fn get_video(
     let v = &v;
     let lower = v.url.to_lowercase();
     let is_hls = !own && (lower.contains(".m3u8") || lower.contains("/hls/") || lower.contains(".mpd"));
+    let (_, mut meta) = read_meta(&db, id);
     if is_hls {
+        // these can't resume, so no partial link is kept for them
+        meta.url.clear();
+        meta.bytes = 0;
+        write_meta(&db, id, &meta);
         if let Some(ff) = find_ffmpeg(&db) {
-            return ffmpeg_copy(app, id, &ff, file, v, cancel).await;
+            return ffmpeg_copy(app, id, &ff, file, v, ctl).await;
         }
         if lower.contains(".m3u8") {
-            return hls_to_file(app, id, file, v, cancel).await;
+            return hls_to_file(app, id, file, v, ctl).await;
         }
         return Err("this stream needs ffmpeg to download. Install it (scoop install ffmpeg) and try again".into());
     }
+    // the bytes from an earlier try count only when it was the same link and the file is still short of its size
+    let have = match std::fs::metadata(file) {
+        Ok(m) if !own && meta.url == v.url && meta.bytes > 0 && m.len() < meta.bytes => m.len(),
+        _ => 0,
+    };
     // a connection that goes quiet fails here, so the next stream is tried instead of hanging forever
     // Koma's own torrent server is exempt: it goes quiet for as long as peers take to answer
     let mut builder = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20));
     if !own {
         builder = builder.read_timeout(std::time::Duration::from_secs(45));
     }
-    let http = builder
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut req = http.get(&v.url);
-    for (k, val) in &v.headers {
-        req = req.header(k, val);
-    }
-    let mut resp = req
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?;
-    let total = resp.content_length().unwrap_or(0);
+    let http = builder.build().map_err(|e| e.to_string())?;
+    let (mut resp, from) = start_stream(&http, v, have, meta.bytes).await?;
+    let total = if from > 0 { meta.bytes } else { resp.content_length().unwrap_or(0) };
     let ctype = resp
         .headers()
         .get("content-type")
@@ -327,34 +487,232 @@ async fn get_video(
     if ctype.starts_with("text/") || ctype.contains("json") || ctype.contains("mpegurl") || ctype.contains("dash+xml") {
         return Err(format!("that link isn't a video file ({ctype})"));
     }
-    let mut f = tokio::fs::File::create(file)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut got = 0u64;
+    // a size of 0 means unknown, which can't resume; the link is kept only when the size is known
+    meta.url = if own { String::new() } else { v.url.clone() };
+    meta.bytes = total;
+    write_meta(&db, id, &meta);
+    let db = &db;
+    let mut f = if from > 0 {
+        tokio::fs::OpenOptions::new().append(true).open(file).await
+    } else {
+        tokio::fs::File::create(file).await
+    }
+    .map_err(|e| e.to_string())?;
+    let mut got = from;
     let mut last = std::time::Instant::now();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
+        if let Err(e) = ctl.check() {
+            let _ = f.flush().await;
+            return Err(e);
         }
         f.write_all(&chunk).await.map_err(|e| e.to_string())?;
         got += chunk.len() as u64;
         if last.elapsed() > std::time::Duration::from_millis(700) {
             last = std::time::Instant::now();
             let pct = (got * 100).checked_div(total).unwrap_or(0) as u32;
-            set_state(app, &db, id, "downloading", pct, 100);
+            set_state(app, db, id, "downloading", pct, 100);
         }
     }
-    f.flush().await.map_err(|e| e.to_string())
+    f.flush().await.map_err(|e| e.to_string())?;
+    if total > 0 && got != total {
+        return Err("the download stopped early".into());
+    }
+    Ok(())
+}
+
+/// Runs one download to the end (done, paused, cancelled or failed), then starts whatever is next in line.
+async fn run(app: AppHandle, id: i64, ctl: Arc<Ctl>) {
+    let result = work(&app, id, &ctl).await;
+    finish(&app, id, result);
+    app.state::<Jobs>().running.lock().unwrap().remove(&id);
+    pump(&app);
+}
+
+async fn work(app: &AppHandle, id: i64, ctl: &Ctl) -> Result<(), String> {
+    let db = app.state::<Store>();
+    let row = db.download(id).map_err(|e| e.to_string())?.ok_or("that download is gone")?;
+    let (req_json, _) = db.download_meta(id).map_err(|e| e.to_string())?;
+    let req: DownloadRequest = serde_json::from_str(&req_json).map_err(|_| "this was saved by an older version, so download it again".to_string())?;
+    let base = root(app, &db);
+    let target = base.join(&row.path);
+    let reg = app.state::<Registry>();
+    let eng = app.state::<Arc<koma_engine::engine::Engine>>();
+    if req.kind == "manga" {
+        let src = source(&db, &reg, &eng, &req.source_id).await?;
+        let pages = src.pages(&req.url).await.map_err(|e| e.to_string())?;
+        if pages.is_empty() {
+            return Err("the source returned no pages".into());
+        }
+        return get_images(app, id, &target, pages, ctl).await;
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // the streams already found first: they carry the viewer's choice and may come from a fallback source
+    let saved: Vec<koma_core::Video> = req.video.iter().cloned().chain(req.alts.iter().cloned()).collect();
+    let mut last = String::new();
+    if !saved.is_empty() {
+        match try_streams(app, id, &target, saved.clone(), &req, ctl).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e == CANCELLED || e == PAUSED => return Err(e),
+            Err(e) => last = e,
+        }
+    }
+    // links expire, so ask the source again
+    let fresh = match source(&db, &reg, &eng, &req.source_id).await {
+        Ok(src) => src.videos(&req.url).await.map_err(|e| format!("couldn't get streams from the source: {e}")),
+        Err(e) => Err(e),
+    };
+    let mut fresh = match fresh {
+        Ok(v) if !v.is_empty() => v,
+        Ok(_) if last.is_empty() => return Err("the source returned no streams".into()),
+        Err(e) if last.is_empty() => return Err(e),
+        _ => return Err(last),
+    };
+    // the quality picked the first time comes first again
+    if let Some(chosen) = saved.first() {
+        fresh.sort_by_key(|v| v.quality != chosen.quality);
+    }
+    try_streams(app, id, &target, fresh, &req, ctl).await
+}
+
+/// Tries up to six streams in turn and keeps the subtitles of the one that works.
+async fn try_streams(
+    app: &AppHandle,
+    id: i64,
+    target: &Path,
+    mut vids: Vec<koma_core::Video>,
+    req: &DownloadRequest,
+    ctl: &Ctl,
+) -> Result<(), String> {
+    let db = app.state::<Store>();
+    // direct links before torrents, keeping the chosen one first among equals
+    vids.sort_by_key(|v| v.url.starts_with("magnet:"));
+    if let Some(m) = vids.iter().find(|v| v.url.starts_with("magnet:")) {
+        let (_, mut meta) = read_meta(&db, id);
+        meta.magnet = m.url.clone();
+        write_meta(&db, id, &meta);
+    }
+    let mut last = String::new();
+    for v in vids.iter().take(6) {
+        match get_video(app, id, target, v, ctl).await {
+            Ok(()) => {
+                // keep the subtitles next to the video; use any stream's list if this one has none
+                let subs = if v.subtitles.is_empty() {
+                    vids.iter().find(|o| !o.subtitles.is_empty()).map(|o| o.subtitles.clone()).unwrap_or_default()
+                } else {
+                    v.subtitles.clone()
+                };
+                let subs: Vec<_> = subs
+                    .into_iter()
+                    .filter(|s| {
+                        let l = s.label.to_lowercase();
+                        req.sub_words.iter().any(|w| l.contains(w.as_str()))
+                    })
+                    .collect();
+                save_subs(target, &subs, &v.headers).await;
+                return Ok(());
+            }
+            Err(e) if e == CANCELLED || e == PAUSED => return Err(e),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Records how a run ended. Done files are final; paused and failed ones keep only what can resume.
+fn finish(app: &AppHandle, id: i64, result: Result<(), String>) {
+    let db = app.state::<Store>();
+    let Ok(Some(row)) = db.download(id) else { return };
+    let base = root(app, &db);
+    match result {
+        Ok(()) => {
+            let (_, mut meta) = read_meta(&db, id);
+            meta.url.clear();
+            meta.bytes = 0;
+            write_meta(&db, id, &meta);
+            let total = row.total.max(row.done).max(1);
+            let _ = db.update_download(id, "done", total, total);
+        }
+        Err(e) if e == CANCELLED => {
+            delete_files(&base, &row.path);
+            let _ = db.remove_download(id);
+        }
+        Err(e) => {
+            let (_, meta) = read_meta(&db, id);
+            // manga pages are whole files and always resume; a video only resumes from a known size
+            let resumable = row.kind == "manga" || (!meta.url.is_empty() && meta.bytes > 0);
+            if !resumable {
+                remove_partial(&base, &row.path);
+            }
+            if e == PAUSED {
+                let _ = db.update_download(id, "paused", row.done, row.total);
+            } else {
+                let _ = db.update_download(id, &format!("failed: {e}"), 0, 0);
+            }
+        }
+    }
+    emit(app);
+}
+
+/// Starts queued downloads while there are free slots.
+pub fn pump(app: &AppHandle) {
+    let db = app.state::<Store>();
+    let jobs = app.state::<Jobs>();
+    if let Ok(rows) = db.downloads() {
+        let mut running = jobs.running.lock().unwrap();
+        let busy: Vec<i64> = running.keys().copied().collect();
+        for id in plan_starts(&rows, &busy, jobs.limit()) {
+            let ctl = Arc::new(Ctl::default());
+            running.insert(id, ctl.clone());
+            let _ = db.update_download(id, "downloading", 0, 0);
+            tauri::async_runtime::spawn(run(app.clone(), id, ctl));
+        }
+    }
+    emit(app);
+}
+
+/// At startup: downloads that were running go back to the queue (their partial files stay for a resume),
+/// the saved concurrency comes back, and queued work starts again. Paused and failed ones stay as they were.
+pub fn recover(app: &AppHandle) {
+    let db = app.state::<Store>();
+    let jobs = app.state::<Jobs>();
+    if let Some(n) = db.get("download_concurrency").ok().flatten().and_then(|s| s.parse::<usize>().ok()) {
+        jobs.limit.store(n.clamp(1, MAX_LIMIT), Ordering::Relaxed);
+    }
+    if let Ok(rows) = db.downloads() {
+        for d in rows.iter().filter(|d| d.state == "downloading") {
+            let _ = db.update_download(d.id, "queued", 0, 0);
+        }
+    }
+    pump(app);
+}
+
+/// Applies a user action to one download.
+fn act(app: &AppHandle, id: i64, action: Action) -> Result<(), String> {
+    let db = app.state::<Store>();
+    let Some(row) = db.download(id).map_err(|e| e.to_string())? else { return Ok(()) };
+    let Some(next) = after_action(&row.state, action) else { return Ok(()) };
+    // a running download stops at its next chunk and records the pause itself
+    if action == Action::Pause && app.state::<Jobs>().signal(id, PAUSE) {
+        return Ok(());
+    }
+    db.update_download(id, next, row.done, row.total).map_err(|e| e.to_string())?;
+    pump(app);
+    Ok(())
+}
+
+fn magnet_in(req: &DownloadRequest) -> String {
+    req.video
+        .iter()
+        .chain(req.alts.iter())
+        .map(|v| v.url.clone())
+        .find(|u| u.starts_with("magnet:"))
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-pub async fn download_start(
-    app: AppHandle,
-    db: State<'_, Store>,
-    jobs: State<'_, Jobs>,
-    req: DownloadRequest,
-) -> Result<i64, String> {
-    let base = root(&app, &db);
+pub fn download_start(app: AppHandle, db: State<'_, Store>, req: DownloadRequest) -> Result<i64, String> {
     let folder = safe_name(&req.title);
     let chapter = safe_name(&req.chapter);
     let rel = if req.kind == "manga" {
@@ -362,105 +720,50 @@ pub async fn download_start(
     } else {
         format!("{folder}/{chapter}.mp4")
     };
+    let rows = db.downloads().map_err(|e| e.to_string())?;
+    let same = |d: &DownloadRow| {
+        d.media_id == req.media_id && d.kind == req.kind && d.chapter == req.chapter && (d.media_id != 0 || d.title == req.title)
+    };
+    if rows.iter().any(|d| same(d) && matches!(d.state.as_str(), "queued" | "downloading" | "paused")) {
+        return Err("That one is already in your downloads.".into());
+    }
+    // two entries must never share files: cancelling one would delete the other's
+    // (Windows treats names that differ only in case as one folder)
+    if rows.iter().any(|d| !same(d) && d.path.to_lowercase() == rel.to_lowercase()) {
+        return Err("Something with the same name is already in your downloads.".into());
+    }
+    // pages saved from another source can't be topped up: they would end up mixed into one chapter
+    if req.kind == "manga" {
+        // only a folder Koma recorded itself is ever cleared: one it knows nothing about may be the user's own
+        let other_source = rows.iter().find(|d| same(d) && d.path == rel).is_some_and(|d| {
+            let saved = db.download_meta(d.id).map(|(r, _)| r).unwrap_or_default();
+            !serde_json::from_str::<DownloadRequest>(&saved).is_ok_and(|p| p.source_id == req.source_id && p.url == req.url)
+        });
+        if other_source {
+            delete_files(&root(&app, &db), &rel);
+        }
+    }
     let row = DownloadRow {
         id: 0,
         media_id: req.media_id,
         kind: req.kind.clone(),
         title: req.title.clone(),
         chapter: req.chapter.clone(),
-        path: rel.clone(),
+        path: rel,
         state: "queued".into(),
         done: 0,
         total: 0,
         cover: req.cover.clone(),
+        prio: 0,
     };
     let id = db.add_download(&row).map_err(|e| e.to_string())?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    jobs.cancel.lock().unwrap().insert(id, cancel.clone());
-    emit(&app);
-    let app2 = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let db = app2.state::<Store>();
-        let reg = app2.state::<Registry>();
-        let eng = app2.state::<Arc<koma_engine::engine::Engine>>();
-        set_state(&app2, &db, id, "downloading", 0, 0);
-        let result: Result<(), String> = async {
-            let src = source(&db, &reg, &eng, &req.source_id).await?;
-            let target = base.join(&rel);
-            if req.kind == "manga" {
-                let pages = src.pages(&req.url).await.map_err(|e| e.to_string())?;
-                if pages.is_empty() {
-                    return Err("the source returned no pages".into());
-                }
-                get_images(&app2, id, &target, pages, &cancel).await
-            } else {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                let mut vids = match req.video.clone() {
-                    Some(v) => std::iter::once(v).chain(req.alts.iter().cloned()).collect(),
-                    None => src
-                        .videos(&req.url)
-                        .await
-                        .map_err(|e| format!("couldn't get streams from the source: {e}"))?,
-                };
-                // direct links before torrents, keeping the chosen one first among equals
-                vids.sort_by_key(|v| v.url.starts_with("magnet:"));
-                if vids.is_empty() {
-                    return Err("the source returned no streams".into());
-                }
-                let mut last = String::new();
-                for v in vids.iter().take(6) {
-                    match get_video(&app2, id, &target, v, &cancel).await {
-                        Ok(()) => {
-                            // keep the subtitles next to the video; use any stream's list if this one has none
-                            let subs = if v.subtitles.is_empty() {
-                                vids.iter().find(|o| !o.subtitles.is_empty()).map(|o| o.subtitles.clone()).unwrap_or_default()
-                            } else {
-                                v.subtitles.clone()
-                            };
-                            let subs: Vec<_> = subs
-                                .into_iter()
-                                .filter(|s| {
-                                    let l = s.label.to_lowercase();
-                                    req.sub_words.iter().any(|w| l.contains(w.as_str()))
-                                })
-                                .collect();
-                            save_subs(&target, &subs, &v.headers).await;
-                            return Ok(());
-                        }
-                        Err(e) if e == "cancelled" => return Err(e),
-                        Err(e) => last = e,
-                    }
-                }
-                Err(last)
-            }
-        }
-        .await;
-        match result {
-            Ok(()) => {
-                let row = db.download(id).ok().flatten();
-                let total = row
-                    .as_ref()
-                    .map(|r| r.total.max(r.done))
-                    .unwrap_or(1)
-                    .max(1);
-                set_state(&app2, &db, id, "done", total, total);
-            }
-            Err(e) if e == "cancelled" => {
-                let _ = db.remove_download(id);
-                let _ = std::fs::remove_file(base.join(&rel));
-                emit(&app2);
-            }
-            Err(e) => {
-                // a half-written file is no use to anyone; the row stays so the reason can be read
-                let _ = std::fs::remove_file(base.join(&rel));
-                let _ = db.update_download(id, &format!("failed: {e}"), 0, 0);
-                emit(&app2);
-            }
-        }
-        app2.state::<Jobs>().cancel.lock().unwrap().remove(&id);
-    });
+    // new downloads go to the back of the line
+    let next = rows.iter().map(|r| r.prio).max().unwrap_or(0) + 1;
+    db.set_download_prio(id, next).map_err(|e| e.to_string())?;
+    let meta = Meta { magnet: magnet_in(&req), ..Default::default() };
+    let saved = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    db.set_download_meta(id, &saved, &serde_json::to_string(&meta).unwrap_or_default()).map_err(|e| e.to_string())?;
+    pump(&app);
     Ok(id)
 }
 
@@ -469,11 +772,87 @@ pub fn download_list(db: State<'_, Store>) -> Result<Vec<DownloadRow>, String> {
     db.downloads().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub fn download_cancel(jobs: State<'_, Jobs>, id: i64) {
-    if let Some(c) = jobs.cancel.lock().unwrap().get(&id) {
-        c.store(true, Ordering::Relaxed);
+/// Removes a download. A running one is stopped first, and it cleans up after itself.
+fn remove(app: &AppHandle, id: i64) -> Result<(), String> {
+    if app.state::<Jobs>().signal(id, CANCEL) {
+        return Ok(());
     }
+    let db = app.state::<Store>();
+    if let Some(d) = db.download(id).map_err(|e| e.to_string())? {
+        delete_files(&root(app, &db), &d.path);
+    }
+    db.remove_download(id).map_err(|e| e.to_string())?;
+    pump(app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn download_cancel(app: AppHandle, id: i64) -> Result<(), String> {
+    remove(&app, id)
+}
+
+#[tauri::command]
+pub fn download_pause(app: AppHandle, id: i64) -> Result<(), String> {
+    act(&app, id, Action::Pause)
+}
+
+#[tauri::command]
+pub fn download_resume(app: AppHandle, id: i64) -> Result<(), String> {
+    act(&app, id, Action::Resume)
+}
+
+#[tauri::command]
+pub fn download_retry(app: AppHandle, id: i64) -> Result<(), String> {
+    act(&app, id, Action::Retry)
+}
+
+/// Moves a waiting or paused download to the front of the queue.
+#[tauri::command]
+pub fn download_top(app: AppHandle, db: State<'_, Store>, id: i64) -> Result<(), String> {
+    let rows = db.downloads().map_err(|e| e.to_string())?;
+    if let Some(d) = rows.iter().find(|d| d.id == id && matches!(d.state.as_str(), "queued" | "paused")) {
+        db.set_download_prio(d.id, top_prio(&rows)).map_err(|e| e.to_string())?;
+        pump(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn download_pause_all(app: AppHandle, db: State<'_, Store>) -> Result<(), String> {
+    for d in db.downloads().map_err(|e| e.to_string())? {
+        let _ = act(&app, d.id, Action::Pause);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn download_resume_all(app: AppHandle, db: State<'_, Store>) -> Result<(), String> {
+    for d in db.downloads().map_err(|e| e.to_string())? {
+        let _ = act(&app, d.id, Action::Resume);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn download_concurrency(jobs: State<'_, Jobs>) -> usize {
+    jobs.limit()
+}
+
+/// Sets how many downloads run at once (1 to 8) and remembers it.
+#[tauri::command]
+pub fn download_set_concurrency(app: AppHandle, db: State<'_, Store>, jobs: State<'_, Jobs>, n: usize) -> Result<usize, String> {
+    let n = n.clamp(1, MAX_LIMIT);
+    jobs.limit.store(n, Ordering::Relaxed);
+    db.set("download_concurrency", &n.to_string()).map_err(|e| e.to_string())?;
+    pump(&app);
+    Ok(n)
+}
+
+/// The torrent link behind a download, for copying. None when it came from a direct link.
+#[tauri::command]
+pub fn download_magnet(db: State<'_, Store>, id: i64) -> Option<String> {
+    let (_, meta) = read_meta(&db, id);
+    (!meta.magnet.is_empty()).then_some(meta.magnet)
 }
 
 /// Saves subtitle tracks beside the video as `<video name>.sub-<n>-<label>.<ext>`. Best effort: a
@@ -552,29 +931,37 @@ pub fn save_screenshot(app: AppHandle, db: State<'_, Store>, name: String, png: 
     Ok(file.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
-pub fn download_remove(app: AppHandle, db: State<'_, Store>, id: i64) -> Result<(), String> {
-    if let Some(d) = db.download(id).map_err(|e| e.to_string())?
-        && let Some(p) = crate::media::inside(&root(&app, &db), &d.path)
-    {
-        if p.is_dir() {
-            let _ = std::fs::remove_dir_all(p);
-        } else {
-            // the subtitle files saved beside it go with it
-            if let (Some(dir), Some(stem)) = (p.parent(), p.file_stem().map(|s| s.to_string_lossy().into_owned())) {
-                let prefix = format!("{stem}.sub-");
-                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                    if e.file_name().to_string_lossy().starts_with(&prefix) {
-                        let _ = std::fs::remove_file(e.path());
-                    }
-                }
+/// Deletes a download's files: the folder for manga, or the video with its subtitle files.
+fn delete_files(base: &Path, rel: &str) {
+    let Some(p) = crate::media::inside(base, rel) else { return };
+    if p.is_dir() {
+        let _ = std::fs::remove_dir_all(&p);
+        return;
+    }
+    // the subtitle files saved beside it go with it
+    if let (Some(dir), Some(stem)) = (p.parent(), p.file_stem().map(|s| s.to_string_lossy().into_owned())) {
+        let prefix = format!("{stem}.sub-");
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(e.path());
             }
-            let _ = std::fs::remove_file(p);
         }
     }
-    db.remove_download(id).map_err(|e| e.to_string())?;
-    emit(&app);
-    Ok(())
+    let _ = std::fs::remove_file(&p);
+}
+
+/// Drops a video's partial file, the one that can't resume.
+fn remove_partial(base: &Path, rel: &str) {
+    if let Some(p) = crate::media::inside(base, rel)
+        && p.is_file()
+    {
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[tauri::command]
+pub fn download_remove(app: AppHandle, id: i64) -> Result<(), String> {
+    remove(&app, id)
 }
 
 /// For manga: relative image paths (served by klocal). For anime: the relative video path.
@@ -611,6 +998,22 @@ pub fn download_files(
 mod tests {
     use super::*;
 
+    fn row(id: i64, prio: i64, state: &str) -> DownloadRow {
+        DownloadRow {
+            id,
+            media_id: 1,
+            kind: "anime".into(),
+            title: "T".into(),
+            chapter: format!("{id}"),
+            path: format!("T/{id}.mp4"),
+            state: state.into(),
+            done: 0,
+            total: 0,
+            cover: None,
+            prio,
+        }
+    }
+
     #[test]
     fn safe_names() {
         assert_eq!(safe_name("Re:Zero / S2?"), "Re_Zero _ S2_");
@@ -618,5 +1021,63 @@ mod tests {
         assert_eq!(safe_name("  a.  "), "a");
         assert_eq!(safe_name("../../x"), ".._.._x");
         assert!(safe_name(&"x".repeat(300)).len() <= 80);
+    }
+
+    #[test]
+    fn pause_resume_retry_lead_to_the_right_state() {
+        use Action::*;
+        assert_eq!(after_action("queued", Pause), Some("paused"));
+        assert_eq!(after_action("downloading", Pause), Some("paused"));
+        assert_eq!(after_action("paused", Pause), None);
+        assert_eq!(after_action("done", Pause), None);
+        assert_eq!(after_action("paused", Resume), Some("queued"));
+        assert_eq!(after_action("queued", Resume), None);
+        assert_eq!(after_action("failed: boom", Retry), Some("queued"));
+        assert_eq!(after_action("done", Retry), None);
+        assert_eq!(after_action("downloading", Retry), None);
+    }
+
+    #[test]
+    fn starts_respect_the_limit_queue_order_and_running_ones() {
+        let rows = vec![row(1, 0, "queued"), row(2, 0, "queued"), row(3, 0, "queued"), row(4, 0, "paused")];
+        assert_eq!(plan_starts(&rows, &[], 2), vec![1, 2]);
+        assert_eq!(plan_starts(&rows, &[1], 2), vec![2]);
+        assert!(plan_starts(&rows, &[1, 2], 2).is_empty());
+        assert_eq!(plan_starts(&rows, &[], 8), vec![1, 2, 3], "paused rows never start on their own");
+    }
+
+    #[test]
+    fn a_moved_download_starts_first() {
+        let mut rows = vec![row(1, 0, "queued"), row(2, 1, "queued"), row(3, 2, "queued")];
+        assert_eq!(top_prio(&rows), -1);
+        rows[2].prio = top_prio(&rows);
+        assert_eq!(plan_starts(&rows, &[], 1), vec![3]);
+        assert!(top_prio(&[]) < 0);
+    }
+
+    #[test]
+    fn concurrency_limit_of_one_runs_one_at_a_time() {
+        let rows = vec![row(1, 0, "queued"), row(2, 0, "queued")];
+        assert_eq!(plan_starts(&rows, &[], 1), vec![1]);
+        assert!(plan_starts(&rows, &[1], 1).is_empty());
+    }
+
+    #[test]
+    fn a_cancel_beats_a_pause_and_a_pause_stops_with_its_own_message() {
+        let c = Ctl::default();
+        assert!(c.check().is_ok() && !c.stopping());
+        c.request(PAUSE);
+        assert_eq!(c.check(), Err(PAUSED.to_string()));
+        c.request(CANCEL);
+        c.request(PAUSE);
+        assert_eq!(c.check(), Err(CANCELLED.to_string()));
+    }
+
+    #[test]
+    fn content_range_totals_parse() {
+        assert_eq!(parse_content_range_total("bytes 100-199/1000"), Some(1000));
+        assert_eq!(parse_content_range_total("bytes */1000"), Some(1000));
+        assert_eq!(parse_content_range_total("bytes 0-1/*"), None);
+        assert_eq!(parse_content_range_total("nonsense"), None);
     }
 }

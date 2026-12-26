@@ -12,6 +12,7 @@ impl koma_engine::Emit for WinEmit {
 mod transcode;
 mod cinema;
 mod downloads;
+mod fillers;
 mod media;
 #[cfg(target_os = "linux")]
 mod loopback;
@@ -25,6 +26,9 @@ mod loopback {
 }
 mod player;
 mod release;
+mod backup;
+mod update;
+mod profiles;
 mod sources;
 
 use koma_core::{Media, MediaKind, Progress};
@@ -37,14 +41,10 @@ use tauri_plugin_opener::OpenerExt;
 type Tracker<'a> = State<'a, AniList>;
 type Db<'a> = State<'a, Store>;
 
-/// App data folder. A debug build can point it elsewhere with KOMA_DATA_DIR so tests never touch real data.
+/// The current profile's data folder. A debug build can point the app elsewhere with KOMA_DATA_DIR so tests
+/// never touch real data.
 pub fn data_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
-    if cfg!(debug_assertions)
-        && let Some(d) = std::env::var_os("KOMA_DATA_DIR")
-    {
-        return std::path::PathBuf::from(d);
-    }
-    app.path().app_data_dir().unwrap_or_default()
+    profiles::folder_of(&profiles::base(app), &profiles::active(app))
 }
 
 /// Same for every window (WebView2 requires it), and lets the mini player start playing without a click.
@@ -234,7 +234,11 @@ async fn pip_open(app: tauri::AppHandle) -> Result<(), String> {
         let _ = w.set_focus();
         return Ok(());
     }
-    let w = WebviewWindowBuilder::new(&app, "pip", WebviewUrl::App("index.html".into()))
+    let mut builder = WebviewWindowBuilder::new(&app, "pip", WebviewUrl::App("index.html".into()));
+    if let Some(dir) = profiles::webview_dir(&app) {
+        builder = builder.data_directory(dir);
+    }
+    let w = builder
         .title("Koma")
         .inner_size(480.0, 270.0)
         .min_inner_size(240.0, 135.0)
@@ -694,6 +698,7 @@ pub fn run() {
         .manage(sources::Registry::default())
         .manage(player::Player::default())
         .manage(downloads::Jobs::default())
+        .manage(profiles::Unlocked::default())
         .manage(std::sync::Arc::new(torrent::Torrents::default()))
         .manage(std::sync::Arc::new(transcode::Transcodes::default()))
         .register_asynchronous_uri_scheme_protocol("kimg", move |ctx, request, responder| {
@@ -771,8 +776,22 @@ pub fn run() {
             share_open,
             sync_progress,
             skip_times,
+            fillers::anime_fillers,
             open_folder,
             downloads_dir,
+            profiles::profiles_get,
+            profiles::profile_unlock,
+            profiles::profile_create,
+            profiles::profile_update,
+            profiles::profile_delete,
+            profiles::profile_switch,
+            backup::backup_list,
+            backup::backup_export,
+            backup::backup_preview,
+            backup::backup_restore,
+            backup::backup_open_folder,
+            backup::backup_restart,
+            update::update_status,
             sources::stremio_add,
             sources::torrent_open,
             sources::torrent_progress,
@@ -808,6 +827,15 @@ pub fn run() {
             downloads::download_list,
             downloads::download_cancel,
             downloads::download_remove,
+            downloads::download_pause,
+            downloads::download_resume,
+            downloads::download_retry,
+            downloads::download_top,
+            downloads::download_pause_all,
+            downloads::download_resume_all,
+            downloads::download_concurrency,
+            downloads::download_set_concurrency,
+            downloads::download_magnet,
             downloads::download_files,
             downloads::download_subs,
             downloads::save_screenshot,
@@ -854,10 +882,6 @@ pub fn run() {
                 let base = loopback::start(app.handle().clone(), img_http, proxy_http)?;
                 app.manage(loopback::MediaBase(Some(base)));
             }
-            // the taskbar and Alt+Tab use the window's own icon, so set it rather than rely on the exe's resource
-            if let (Some(w), Some(i)) = (app.get_webview_window("main"), app.default_window_icon().cloned()) {
-                let _ = w.set_icon(i);
-            }
             transcode::clean(app.handle());
             let dir = data_dir(app.handle());
             std::fs::create_dir_all(&dir)?;
@@ -873,7 +897,7 @@ pub fn run() {
             let eng_dir = std::env::var_os("KOMA_ENGINE_DIR")
                 .filter(|_| cfg!(debug_assertions))
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| dir.join("engine"));
+                .unwrap_or_else(|| dir.join("engine")); // per profile: removing a source or its login must not touch another's
             let eng = engine::Engine::new(eng_dir);
             let reaper = eng.clone();
             tauri::async_runtime::spawn(async move {
@@ -881,7 +905,20 @@ pub fn run() {
             });
             koma_engine::engine::share(eng.clone());
             app.manage(eng);
+            // queued downloads from last time start again; ones that were mid-way go back in line
+            downloads::recover(app.handle());
             release::start_watcher(app.handle().clone());
+            // the window is made here rather than by the config, so another profile can have its own browser data
+            let conf = app.config().app.windows.first().cloned().ok_or("no window configured")?;
+            let mut window = tauri::WebviewWindowBuilder::from_config(app.handle(), &conf)?;
+            if let Some(dir) = profiles::webview_dir(app.handle()) {
+                window = window.data_directory(dir);
+            }
+            let window = window.build()?;
+            // the taskbar and Alt+Tab use the window's own icon, so set it rather than rely on the exe's resource
+            if let Some(i) = app.default_window_icon().cloned() {
+                let _ = window.set_icon(i);
+            }
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()

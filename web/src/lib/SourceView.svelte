@@ -7,6 +7,10 @@
   import { playEpisode, readChapter, downloadChapter, downloadResume, streamResume, type Ctx } from './playback.svelte'
   import { chapterNumber, fmtDate, errText, clock } from './util'
   import { reader, openReader } from './readerstate.svelte'
+  import { toast } from './toast.svelte'
+  import { askConfirm } from './confirm.svelte'
+  import { loadFillers } from './fillers'
+  import { tagFor, type EpisodeFlag } from './fillerlogic'
 
   let {
     sourceId, url, kind, title, media = null, malId = null, total = null, cover = null, hero = false, image = null,
@@ -39,6 +43,12 @@
   const chapters = $derived(detail?.chapters ?? [])
   const progress = $derived(media ? (entryFor(media.id, kind)?.progress ?? 0) : 0)
   const nums = $derived(chapters.map((c, i) => chapterNumber(c, i, chapters.length)))
+  // filler and recap badges, for anime with a MyAnimeList id only. Quietly nothing when the lookup fails.
+  let fillers = $state<EpisodeFlag[]>([])
+  $effect(() => {
+    const want = kind === 'anime' ? malId : null
+    loadFillers(want).then((f) => { if (want === (kind === 'anime' ? malId : null)) fillers = f })
+  })
   // "next up" is the chapter right after what AniList says is finished
   const nextIdx = $derived(Math.max(0, nextIndex(chapters, nums, progress, media ? media.id : null, kind)))
   $effect(() => {
@@ -63,6 +73,18 @@
     return asc ? idx.reverse() : idx
   })
   const verb = $derived(kind === 'anime' ? 'Play' : 'Read')
+  const dlFor = (i: number) => (media ? downloadFor(media.id, kind, chapters[i].name) : data.downloads.find((d) => d.chapter === chapters[i].name && d.title === title))
+  // unwatched and not downloaded yet, in list order
+  const todo = (i: number) => !(media && nums[i] <= progress) && !dlFor(i)
+  async function downloadUnwatched() {
+    const list = chapters.map((_, i) => i).filter(todo)
+    const unit = kind === 'anime' ? 'episodes' : 'chapters'
+    if (list.length === 0) { toast('Nothing left to download here.', 'info'); return }
+    if (list.length > 10 && !(await askConfirm(`Queue ${list.length} ${unit}? They go into the Downloads queue and take a while, and they need room on your drive.`, 'Download'))) return
+    toast(`Queueing ${list.length} ${unit}`, 'info', 2500)
+    // one at a time: each finds its stream first, then joins the queue
+    for (const i of list) await downloadChapter(ctxFor(i), kind)
+  }
 </script>
 
 {#if loading}
@@ -104,16 +126,19 @@
       </button>
       <input class="field" placeholder="Filter" bind:value={filter} aria-label="Filter {kind === 'anime' ? 'episodes' : 'chapters'}" />
       <button class="btn" onclick={() => (asc = !asc)} title="Reverse order"><Icon name="rows" size={16} /> {asc ? 'Oldest first' : 'Newest first'}</button>
+      <button class="btn" onclick={downloadUnwatched} title="Queue every unwatched {kind === 'anime' ? 'episode' : 'chapter'} for download"><Icon name="downloads" size={16} /> Download unwatched</button>
     </div>
     <ul class="list">
       {#each rows as i (chapters[i].url)}
         {@const c = chapters[i]}
         {@const dl = media ? downloadFor(media.id, kind, c.name) : data.downloads.find((d) => d.chapter === c.name && d.title === title)}
         {@const done = media && nums[i] <= progress}
+        {@const label = tagFor(fillers, nums[i])}
         <li class:next={i === nextIdx} class:done>
           <button class="main" onclick={() => act(i)}>
             <span class="ico">{#if done}<Icon name="check" size={16} />{:else}<Icon name={kind === 'anime' ? 'play' : 'read'} size={14} />{/if}</span>
             <span class="name selectable">{c.name}</span>
+            {#if label}<span class="tag legend">{label}</span>{/if}
             <span class="sub dim">{[c.scanlator, fmtDate(c.date)].filter(Boolean).join(' · ')}</span>
           </button>
           {#if dl}

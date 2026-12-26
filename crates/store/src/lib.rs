@@ -1,4 +1,5 @@
 //! Local persistence: settings (including the tracker token) and watch/read progress.
+pub mod backup;
 pub mod films;
 pub mod secret;
 pub mod watch;
@@ -9,12 +10,14 @@ use std::sync::Mutex;
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// The keyring entry this database's sign-in is kept under (Linux). Extra profiles get their own.
+    account: String,
 }
 
 /// Version of the tables this build expects, stored in SQLite's `user_version`. A database from before
 /// versioning reports 0 and already has version 1's tables. Future changes add a step that runs only
 /// when the stored version is lower, so each one happens exactly once.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 pub type StoreError = rusqlite::Error;
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -93,11 +96,39 @@ impl Store {
         conn.execute_batch(films::SCHEMA)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < SCHEMA_VERSION {
+            // all or nothing: a half-done upgrade would leave a database that can't be opened again
+            let tx = conn.unchecked_transaction()?;
+            if version < 2 {
+                // download queue columns, and the title joins the key so unlinked shows don't share rows
+                tx.execute_batch(
+                    "CREATE TABLE downloads_new (
+                       id INTEGER PRIMARY KEY AUTOINCREMENT, media_id INTEGER NOT NULL, kind TEXT NOT NULL,
+                       title TEXT NOT NULL, chapter TEXT NOT NULL, path TEXT NOT NULL,
+                       state TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+                       cover TEXT, prio INTEGER NOT NULL DEFAULT 0, request TEXT NOT NULL DEFAULT '',
+                       meta TEXT NOT NULL DEFAULT '', UNIQUE(media_id, kind, title, chapter)
+                     );
+                     INSERT INTO downloads_new(id,media_id,kind,title,chapter,path,state,done,total,cover)
+                       SELECT id,media_id,kind,title,chapter,path,state,done,total,cover FROM downloads;
+                     DROP TABLE downloads;
+                     ALTER TABLE downloads_new RENAME TO downloads;",
+                )?;
+            }
             // migrations from older versions go here, in order, before the stamp below
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
         }
+        // profiles keep their database in profiles/<id>/
+        let account = conn
+            .path()
+            .map(std::path::Path::new)
+            .and_then(|p| p.parent())
+            .filter(|d| d.parent().is_some_and(|p| p.ends_with("profiles")))
+            .and_then(|d| d.file_name())
+            .map_or_else(|| "anilist".to_string(), |id| format!("anilist-{}", id.to_string_lossy()));
         Ok(Self {
             conn: Mutex::new(conn),
+            account,
         })
     }
 
@@ -210,6 +241,9 @@ pub struct DownloadRow {
     pub done: u32,
     pub total: u32,
     pub cover: Option<String>,
+    /// Queue order: lower starts first, ties go by id.
+    #[serde(default)]
+    pub prio: i64,
 }
 
 impl Store {
@@ -339,17 +373,27 @@ impl Store {
 
     pub fn add_download(&self, d: &DownloadRow) -> Result<i64> {
         let c = self.conn.lock().unwrap();
+        // a show known to AniList is the same one whatever its title says; others are told apart by title
+        let existing: Option<i64> = c
+            .query_row(
+                "SELECT id FROM downloads WHERE media_id=?1 AND kind=?2 AND chapter=?3 AND (?1!=0 OR title=?4)",
+                params![d.media_id as i64, d.kind, d.chapter, d.title],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            c.execute(
+                "UPDATE downloads SET path=?2,state=?3,done=0,total=?4 WHERE id=?1",
+                params![id, d.path, d.state, d.total],
+            )?;
+            return Ok(id);
+        }
         c.execute(
             "INSERT INTO downloads(media_id,kind,title,chapter,path,state,done,total,cover)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(media_id,kind,chapter) DO UPDATE SET path=excluded.path,state=excluded.state,done=0,total=excluded.total",
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![d.media_id as i64, d.kind, d.title, d.chapter, d.path, d.state, d.done, d.total, d.cover],
         )?;
-        c.query_row(
-            "SELECT id FROM downloads WHERE media_id=?1 AND kind=?2 AND chapter=?3",
-            params![d.media_id as i64, d.kind, d.chapter],
-            |r| r.get(0),
-        )
+        Ok(c.last_insert_rowid())
     }
 
     pub fn update_download(&self, id: i64, state: &str, done: u32, total: u32) -> Result<()> {
@@ -362,7 +406,7 @@ impl Store {
 
     pub fn downloads(&self) -> Result<Vec<DownloadRow>> {
         let c = self.conn.lock().unwrap();
-        let mut st = c.prepare("SELECT id,media_id,kind,title,chapter,path,state,done,total,cover FROM downloads ORDER BY id DESC")?;
+        let mut st = c.prepare("SELECT id,media_id,kind,title,chapter,path,state,done,total,cover,prio FROM downloads ORDER BY id DESC")?;
         st.query_map([], |r| {
             Ok(DownloadRow {
                 id: r.get(0)?,
@@ -375,9 +419,31 @@ impl Store {
                 done: r.get(7)?,
                 total: r.get(8)?,
                 cover: r.get(9)?,
+                prio: r.get(10)?,
             })
         })?
         .collect()
+    }
+
+    pub fn set_download_prio(&self, id: i64, prio: i64) -> Result<()> {
+        self.conn.lock().unwrap().execute("UPDATE downloads SET prio=?2 WHERE id=?1", params![id, prio])?;
+        Ok(())
+    }
+
+    /// The saved request (JSON) and the queue details (JSON) of a download; empty when there are none.
+    pub fn download_meta(&self, id: i64) -> Result<(String, String)> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row("SELECT request,meta FROM downloads WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_download_meta(&self, id: i64, request: &str, meta: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE downloads SET request=?2,meta=?3 WHERE id=?1",
+            params![id, request, meta],
+        )?;
+        Ok(())
     }
 
     pub fn download(&self, id: i64) -> Result<Option<DownloadRow>> {
@@ -496,6 +562,7 @@ mod tests {
             done: 0,
             total: 10,
             cover: None,
+            prio: 0,
         };
         let id = s.add_download(&d).unwrap();
         s.update_download(id, "done", 10, 10).unwrap();
@@ -507,6 +574,30 @@ mod tests {
         );
         s.remove_download(id).unwrap();
         assert!(s.downloads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn download_queue_fields_round_trip() {
+        let s = Store::in_memory().unwrap();
+        let d = DownloadRow {
+            id: 0,
+            media_id: 9,
+            kind: "anime".into(),
+            title: "T".into(),
+            chapter: "1".into(),
+            path: "T/1.mp4".into(),
+            state: "queued".into(),
+            done: 0,
+            total: 0,
+            cover: None,
+            prio: 0,
+        };
+        let id = s.add_download(&d).unwrap();
+        s.set_download_prio(id, -3).unwrap();
+        s.set_download_meta(id, "{\"a\":1}", "{\"magnet\":\"magnet:?x\"}").unwrap();
+        assert_eq!(s.download(id).unwrap().unwrap().prio, -3);
+        assert_eq!(s.download_meta(id).unwrap(), ("{\"a\":1}".to_string(), "{\"magnet\":\"magnet:?x\"}".to_string()));
+        assert_eq!(s.download_meta(999).unwrap(), (String::new(), String::new()));
     }
 
     #[test]
@@ -585,5 +676,29 @@ mod origin_tests {
         assert!(conflicting_install(&installed, &row("7", Some("https://a.example/index.json"))).is_none());
         assert!(conflicting_install(&installed, &row("8", Some("https://b.example/index.json"))).is_none());
     }
-}
 
+    #[test]
+    fn an_old_database_upgrades_and_keeps_its_downloads() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE downloads (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, media_id INTEGER NOT NULL, kind TEXT NOT NULL,
+               title TEXT NOT NULL, chapter TEXT NOT NULL, path TEXT NOT NULL,
+               state TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+               cover TEXT, UNIQUE(media_id, kind, chapter)
+             );
+             INSERT INTO downloads(media_id,kind,title,chapter,path,state,done,total) VALUES(0,'anime','Show A','Episode 1','a/1.mp4','done',1,1);
+             PRAGMA user_version=1;",
+        )
+        .unwrap();
+        let s = Store::from_conn(c).unwrap();
+        let rows = s.downloads().unwrap();
+        assert_eq!((rows.len(), rows[0].title.as_str(), rows[0].state.as_str()), (1, "Show A", "done"));
+        // another unlinked show's episode 1 gets its own row
+        let mut other = rows[0].clone();
+        other.title = "Show B".into();
+        other.path = "b/1.mp4".into();
+        assert_ne!(s.add_download(&other).unwrap(), rows[0].id);
+        assert_eq!(s.downloads().unwrap().len(), 2);
+    }
+}

@@ -51,7 +51,7 @@ export function parseCues(text: string): Cue[] {
     const start = stamp(a)
     const end = stamp((rest ?? '').trim().split(/\s+/)[0] ?? '')
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue
-    const html = cleanCueText(lines.slice(ti + 1).join('\n'))
+    const html = cleanCueText(lines.slice(ti + 1).join('\n').trim())
     if (html) cues.push({ start, end, html })
   }
   return cues.sort((x, y) => x.start - y.start)
@@ -85,4 +85,35 @@ export function labelMatches(label: string, code: string): boolean {
   const l = label.toLowerCase()
   if (langWords(code).some((w) => l.includes(w))) return true
   return new RegExp(`(^|[^a-z])${code.toLowerCase()}([^a-z]|$)`).test(l)
+}
+
+/** Absolute addresses of the segments in an HLS subtitle playlist (the lines that aren't tags). */
+export function hlsSubSegments(playlist: string, base: string): string[] {
+  const out: string[] = []
+  for (const raw of playlist.replace(/\r\n?/g, '\n').split('\n')) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    try { out.push(new URL(line, base).href) } catch { /* not an address: skip it */ }
+  }
+  return out
+}
+
+/**
+ * Seconds to add to a WebVTT segment's cue times so they line up with the playlist's timeline. HLS writes the
+ * mapping in an X-TIMESTAMP-MAP header (MPEGTS on a 90 kHz clock against LOCAL). No mapping means no shift.
+ */
+export function vttTimestampOffset(text: string, videoStart = 0): number {
+  const m = text.match(/^X-TIMESTAMP-MAP=(.*)$/m)
+  if (!m) return 0
+  const mpeg = m[1].match(/MPEGTS:(\d+)/)
+  const local = m[1].match(/LOCAL:([\d:.,]+)/)
+  if (!mpeg || !local) return 0
+  const offset = Number(mpeg[1]) / 90000 - stamp(local[1]) - videoStart
+  return Number.isFinite(offset) ? offset : 0
+}
+
+/** Moves every cue by `d` seconds, dropping any that end up before the start of the film. */
+export function shiftCues(cues: Cue[], d: number): Cue[] {
+  if (!d) return cues
+  return cues.map((c) => ({ ...c, start: c.start + d, end: c.end + d })).filter((c) => c.end > 0)
 }

@@ -12,31 +12,32 @@ const IN_KEYRING: &str = "keyring";
 /// Tests never touch the real keyring.
 #[cfg(all(target_os = "linux", not(test)))]
 mod ring {
-    fn run<T: Send + 'static>(f: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static) -> Option<T> {
+    fn run<T: Send + 'static>(account: &str, f: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static) -> Option<T> {
+        let account = account.to_owned();
         // on its own thread: the D-Bus client blocks, which an async runtime thread must not do
-        std::thread::spawn(move || keyring::Entry::new("app.koma", "anilist").and_then(f).ok()).join().ok().flatten()
+        std::thread::spawn(move || keyring::Entry::new("app.koma", &account).and_then(f).ok()).join().ok().flatten()
     }
-    pub fn set(token: &str) -> bool {
+    pub fn set(account: &str, token: &str) -> bool {
         let t = token.to_owned();
-        run(move |e| e.set_password(&t)).is_some()
+        run(account, move |e| e.set_password(&t)).is_some()
     }
-    pub fn get() -> Option<String> {
-        run(|e| e.get_password())
+    pub fn get(account: &str) -> Option<String> {
+        run(account, |e| e.get_password())
     }
-    pub fn delete() {
-        run(|e| e.delete_credential());
+    pub fn delete(account: &str) {
+        run(account, |e| e.delete_credential());
     }
 }
 
 #[cfg(not(all(target_os = "linux", not(test))))]
 mod ring {
-    pub fn set(_token: &str) -> bool {
+    pub fn set(_account: &str, _token: &str) -> bool {
         false
     }
-    pub fn get() -> Option<String> {
+    pub fn get(_account: &str) -> Option<String> {
         None
     }
-    pub fn delete() {}
+    pub fn delete(_account: &str) {}
 }
 
 #[cfg(windows)]
@@ -115,10 +116,10 @@ impl Store {
     pub fn load_token(&self) -> Option<String> {
         let raw = self.get(KEY).ok().flatten()?;
         if raw == IN_KEYRING {
-            return ring::get();
+            return ring::get(&self.account);
         }
         let token = if raw.starts_with(PREFIX) { decode(&raw)? } else { raw.clone() };
-        if ring::set(&token) {
+        if ring::set(&self.account, &token) {
             let _ = self.set(KEY, IN_KEYRING);
         } else if !raw.starts_with(PREFIX)
             && let Some(sealed) = encode(&token)
@@ -131,13 +132,13 @@ impl Store {
     /// Saves the token in protected form, or removes it when `token` is `None`.
     pub fn save_token(&self, token: Option<&str>) -> Result<()> {
         match token {
-            Some(t) if ring::set(t) => self.set(KEY, IN_KEYRING),
+            Some(t) if ring::set(&self.account, t) => self.set(KEY, IN_KEYRING),
             Some(t) => match encode(t) {
                 Some(sealed) => self.set(KEY, &sealed),
                 None => Err(rusqlite::Error::InvalidQuery),
             },
             None => {
-                ring::delete();
+                ring::delete(&self.account);
                 self.remove(KEY)
             }
         }
