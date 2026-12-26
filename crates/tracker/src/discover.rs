@@ -243,18 +243,30 @@ impl AniList {
             return Ok(page);
         }
         let mut found: Vec<Card> = Vec::new();
+        let mut answered = false;
+        let mut last_err = None;
         for batch in crate::fuzzy::variants(typed).chunks(3) {
             let results = futures_util::future::join_all(batch.iter().map(|v| self.find_once(q, Some(v)))).await;
-            for r in results.into_iter().flatten() {
-                for c in r.cards {
-                    if !found.iter().any(|f| f.media.id == c.media.id) {
-                        found.push(c);
+            for r in results {
+                match r {
+                    Ok(page) => {
+                        answered = true;
+                        for c in page.cards {
+                            if !found.iter().any(|f| f.media.id == c.media.id) {
+                                found.push(c);
+                            }
+                        }
                     }
+                    Err(e) => last_err = Some(e),
                 }
             }
             if !found.is_empty() {
                 break;
             }
+        }
+        // every spelling failed: that is an outage, not "no matches"
+        if !answered && let Some(e) = last_err {
+            return Err(e);
         }
         found.sort_by(|a, b| {
             crate::fuzzy::score(typed, &b.media.title).total_cmp(&crate::fuzzy::score(typed, &a.media.title))

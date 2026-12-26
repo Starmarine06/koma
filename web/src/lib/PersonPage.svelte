@@ -53,7 +53,7 @@
         <h2 class="legend">{kind === 'studio' ? 'Productions' : 'Works'} <span class="dim">{c.works.length}</span></h2>
         <div class="sort" role="group" aria-label="Sort">
           {#each [['popular', 'Popular'], ['new', 'Newest'], ['score', 'Top rated']] as [v, l]}
-            <button class="btn ghost" class:on={sort === v} onclick={() => (sort = v as typeof sort)}>{l}</button>
+            <button class="btn ghost" class:on={sort === v} aria-pressed={sort === v} onclick={() => (sort = v as typeof sort)}>{l}</button>
           {/each}
         </div>
       </div>

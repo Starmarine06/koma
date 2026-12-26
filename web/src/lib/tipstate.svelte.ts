@@ -3,7 +3,12 @@ import { countdown } from './util'
 import { matches } from './match.svelte'
 import { cards, type Fact } from './behavior.svelte'
 
+// the newest 200 lookups are kept; older ones are fetched again if the pointer comes back to them
 const cache = new Map<string, Promise<api.MediaDetail>>()
+function remember(k: string, p: Promise<api.MediaDetail>) {
+  cache.set(k, p)
+  if (cache.size > 200) cache.delete(cache.keys().next().value!)
+}
 const plain = (t: string) => t.replace(/~!.*?!~/gs, '').replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
 const nice = (s?: string | null) => (s ? s.replaceAll('_', ' ').toLowerCase().replace(/^./, (c) => c.toUpperCase()) : '')
 
@@ -11,7 +16,7 @@ const nice = (s?: string | null) => (s ? s.replaceAll('_', ' ').toLowerCase().re
 export function mediaTip(id: number): () => Promise<Tip | null> {
   return async () => {
     const k = String(id)
-    if (!cache.has(k)) cache.set(k, api.mediaDetail(id))
+    if (!cache.has(k)) remember(k, api.mediaDetail(id))
     let d: api.MediaDetail
     try { d = await cache.get(k)! } catch { cache.delete(k); return null }
     const unit = d.kind === 'manga' ? 'chapters' : 'episodes'
@@ -60,9 +65,16 @@ export function showTip(el: HTMLElement, src: TipSource, delay = cards.hoverDela
     if (!data || !el.isConnected || !el.matches(':hover, :focus-visible')) return
     const r = el.getBoundingClientRect()
     Object.assign(tip, { open: true, x: r.left, y: r.top, w: r.width, h: r.height, data })
+    // the card reads the hover card's text to a screen reader while it is up
+    described?.removeAttribute('aria-describedby')
+    described = el
+    el.setAttribute('aria-describedby', 'koma-tip')
   }, delay)
 }
+let described: HTMLElement | null = null
 export function hideTip() {
   clearTimeout(timer)
   tip.open = false
+  described?.removeAttribute('aria-describedby')
+  described = null
 }

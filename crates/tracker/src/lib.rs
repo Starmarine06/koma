@@ -19,6 +19,19 @@ pub enum TrackerError {
     Shape,
 }
 
+impl TrackerError {
+    /// AniList refused the saved token. Only this may sign the user out: a network or server problem keeps the sign-in.
+    pub fn is_auth(&self) -> bool {
+        match self {
+            TrackerError::Api(m) => {
+                let m = m.to_lowercase();
+                m.contains("invalid token") || m.contains("unauthorized") || m.contains("\"status\":401")
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaDetail {
     #[serde(flatten)]
@@ -158,18 +171,38 @@ const TRENDING_Q: &str = "query($type:MediaType){Page(perPage:30){media(type:$ty
 const DETAIL_Q: &str = "query($id:Int){Media(id:$id){id type title{romaji english native} synonyms coverImage{large} bannerImage description(asHtml:false) episodes chapters duration format averageScore popularity favourites genres status idMal season seasonYear nextAiringEpisode{episode airingAt} studios(isMain:true){nodes{name}} allStudios:studios{edges{isMain node{id name isAnimationStudio}}} source startDate{year month day} endDate{year month day} characters(sort:[ROLE,RELEVANCE],perPage:12){edges{role node{id name{full} image{medium}} voiceActors(language:JAPANESE){id name{full} image{medium}}}} staff(sort:RELEVANCE,perPage:18){edges{role node{id name{full} image{medium}}}} tags{name rank isMediaSpoiler} trailer{id site} relations{edges{relationType node{id type format title{romaji english} coverImage{large}}}} recommendations(sort:RATING_DESC,perPage:12){nodes{mediaRecommendation{id type title{romaji english} coverImage{large}}}}}}";
 
 /// AniList allows only so many requests a minute, and says how long to wait when that is used up.
-/// Waits that out and asks again, so a busy moment (startup, mostly) is a short delay and not an error.
+/// Waits that out and asks again, and retries a dropped connection or a server error, so a busy moment
+/// (startup, mostly) or a flaky connection is a short delay and not an error. Three attempts in all.
 async fn send_patiently(req: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
-    for attempt in 1..=2u64 {
-        let Some(again) = req.try_clone() else { break };
-        let res = again.send().await?;
-        if res.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Ok(res);
+    const TRIES: u64 = 3;
+    let mut attempt = 0u64;
+    loop {
+        attempt += 1;
+        let Some(again) = req.try_clone() else { return req.send().await };
+        match again.send().await {
+            Ok(res) if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < TRIES => {
+                let asked = res.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+                tokio::time::sleep(std::time::Duration::from_secs(asked.unwrap_or(5 * attempt).min(65))).await;
+            }
+            Ok(res) if res.status().is_server_error() && attempt < TRIES => {
+                tokio::time::sleep(std::time::Duration::from_millis(800 * attempt)).await;
+            }
+            Ok(res) => return Ok(res),
+            Err(e) if (e.is_connect() || e.is_timeout()) && attempt < TRIES => {
+                tokio::time::sleep(std::time::Duration::from_millis(800 * attempt)).await;
+            }
+            Err(e) => return Err(e),
         }
-        let asked = res.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-        tokio::time::sleep(std::time::Duration::from_secs(asked.unwrap_or(5 * attempt).min(65))).await;
     }
-    req.send().await
+}
+
+/// Retry-after handling is in `send_patiently`; a client that never waits forever is built here.
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(25))
+        .build()
+        .expect("http client")
 }
 
 fn type_str(kind: MediaKind) -> &'static str {
@@ -493,7 +526,7 @@ impl Default for AniList {
 impl AniList {
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: http_client(),
             token: Arc::new(RwLock::new(None)),
         }
     }
@@ -544,18 +577,30 @@ impl AniList {
             return Ok(first);
         }
         let mut found: Vec<Media> = Vec::new();
+        let mut answered = false;
+        let mut last_err = None;
         for batch in fuzzy::variants(q).chunks(3) {
             let results = futures_util::future::join_all(batch.iter().map(|v| self.search_raw(v, kind))).await;
-            for r in results.into_iter().flatten() {
-                for m in r {
-                    if !found.iter().any(|f| f.id == m.id) {
-                        found.push(m);
+            for r in results {
+                match r {
+                    Ok(list) => {
+                        answered = true;
+                        for m in list {
+                            if !found.iter().any(|f| f.id == m.id) {
+                                found.push(m);
+                            }
+                        }
                     }
+                    Err(e) => last_err = Some(e),
                 }
             }
             if !found.is_empty() {
                 break;
             }
+        }
+        // every spelling failed: that is an outage, not "no matches"
+        if !answered && let Some(e) = last_err {
+            return Err(e);
         }
         found.sort_by(|a, b| fuzzy::score(q, &b.title).total_cmp(&fuzzy::score(q, &a.title)));
         found.retain(|m| fuzzy::score(q, &m.title) > 0.3);
@@ -729,6 +774,14 @@ mod tests {
     }
 
     #[test]
+    fn only_a_refused_token_counts_as_signed_out() {
+        assert!(TrackerError::Api(r#"[{"message":"Invalid token","status":400}]"#.into()).is_auth());
+        assert!(TrackerError::Api(r#"[{"message":"Unauthorized","status":401}]"#.into()).is_auth());
+        assert!(!TrackerError::Api(r#"[{"message":"Too Many Requests","status":429}]"#.into()).is_auth());
+        assert!(!TrackerError::Shape.is_auth());
+    }
+
+    #[test]
     fn bad_shape_is_an_error() {
         assert!(matches!(
             parse_list(&json!({}), MediaKind::Anime),
@@ -840,6 +893,13 @@ mod patience_tests {
     #[tokio::test]
     async fn waits_and_asks_again_after_too_many_requests() {
         let url = server(&["429 Too Many Requests", "200 OK"]);
+        let res = send_patiently(reqwest::Client::new().get(url)).await.unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn retries_a_server_error_once() {
+        let url = server(&["503 Service Unavailable", "200 OK"]);
         let res = send_patiently(reqwest::Client::new().get(url)).await.unwrap();
         assert_eq!(res.status(), 200);
     }

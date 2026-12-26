@@ -2,7 +2,8 @@
   import { untrack } from 'svelte'
   import * as api from './api'
   import Icon from './Icon.svelte'
-  import { player, playerPrefs, savePlayerPrefs, playerDefaults, SUB_FONTS } from './playerstate.svelte'
+  import { player, playerPrefs, savePlayerPrefs, playerDefaults, SUB_FONTS, getShowPrefs, setShowPrefs, type ShowPrefs } from './playerstate.svelte'
+  import { matchLabel, stepVolume, countdownStep, shouldReconnect, showKey, STALL_MS } from './playerlogic'
   import { logPlayed } from './activity.svelte'
   import { prepareEpisode, rememberStream, forgetStreams, markWatched, playExternal, type PVideo, type Ctx } from './playback.svelte'
   import { stream, streamKind, absolutize } from './stream'
@@ -67,6 +68,22 @@
   let hoverAt = $state<number | null>(null)
   let upNext = $state<number | null>(null)
   let upNextTimer: number | undefined
+  // ---- resilience, memory and small bits of state ----
+  let clickTimer: number | undefined // a single click waits briefly in case it becomes a double click
+  let stallTimer: number | undefined
+  let stallRetries = 0
+  let subWant: string | undefined // subtitle choice to restore when the next stream attaches ('off', a label, or undefined for the default)
+  let embeddedWant: string | undefined // a label to find among the stream's own subtitle tracks once they are listed
+  let advanced = false // this episode was reached by going to the next one (used before the previous one counts as watched)
+  let shown = { name: '', url: '', number: 0 } // the episode on screen, so progress is saved against the right one
+  let offerAt = 0 // resume point to offer "Start over" for, set when a saved position is applied
+  let startOverAt = $state<number | null>(null)
+  let startOverTimer: number | undefined
+  let boostGain: GainNode | null = null
+  let boostCtx: AudioContext | null = null
+  const showPrefs = (): ShowPrefs => getShowPrefs(showKey(ctx.media?.id, ctx.title))
+  const rememberShow = (patch: ShowPrefs) => setShowPrefs(showKey(ctx.media?.id, ctx.title), patch)
+  const currentSubLabel = () => (subId === 'off' ? 'off' : (tracks.find((t) => t.id === subId)?.label ?? 'off'))
 
   // ---- ui state ----
   let chrome = $state(true)
@@ -79,7 +96,7 @@
   let level = $state(-1)
   let audio = $state<Level[]>([])
   let audioSel = $state(0)
-  type SubTrack = { id: string; label: string; kind: 'ext' | 'hls' | 'file'; url?: string; idx?: number; text?: string }
+  type SubTrack = { id: string; label: string; kind: 'ext' | 'hls' | 'file'; url?: string; idx?: number; text?: string; local?: boolean }
   let tracks = $state<SubTrack[]>([])
   let subId = $state('off')
   let subHtml = $state<string[]>([])
@@ -108,10 +125,11 @@
     loading = true
     error = ''
     ended = false
-    upNext = null
-    clearTimeout(upNextTimer)
+    cancelUpNext()
     time = 0; duration = 0; bufferedTo = 0; playing = false; buffering = true
-    tracks = []; subId = 'off'; subHtml = []; cues = []; levels = []; audio = []; level = -1; subDelay = 0
+    tracks = []; subId = 'off'; subHtml = []; cues = []; levels = []; audio = []; level = -1
+    subDelay = showPrefs().subDelay ?? 0
+    startOverAt = null; clearTimeout(startOverTimer); stallRetries = 0; disarmStall()
     watchedMarked = false
     // hold the score question until the point in the episode chosen in Settings
     if (!rating.media) rating.wait = true
@@ -121,16 +139,21 @@
       if (my !== token) return
       fromSaved = !!prep.cached; remembered = false
       videos = prep.videos; vIdx = prep.pick; number = prep.number; key = prep.key; via = prep.via
-      // starting episode n means n-1 is done, so the list keeps up when episodes are watched back to back
-      if (prep.number > 1) markWatched(ctx, Math.ceil(prep.number) - 1)
+      shown = { name: chapters[i]?.name ?? '', url: chapters[i]?.url ?? '', number: prep.number }
+      // only when this episode was reached by going forward is the one before it done (so jumping ahead in the list doesn't mark a run of episodes watched)
+      const reachedByNext = advanced
+      advanced = false
+      if (prep.number > 1 && reachedByNext) markWatched(ctx, Math.ceil(prep.number) - 1)
       skips = []; skipsRequested = false; skippedAuto.clear()
       applySourceSkips()
       resumeAt = await api.resumeGet(key).catch(() => 0)
+      if (resumeAt > 5) offerAt = resumeAt
+      subWant = showPrefs().sub
       skipLoad = !player.local && (await api.settingGet('skip_load').catch(() => null)) === '1'
       if (skipLoad) {
         // the opening and ending must be known before the stream starts, or they'd already be downloading
         try {
-          const online = await Promise.race([api.skipTimes(ctx.media?.id ?? 0, ctx.malId, number, 0), new Promise<[]>((r) => setTimeout(() => r([]), 2500))])
+          const online = await Promise.race([api.skipTimes(ctx.media?.id ?? 0, ctx.malId, number, showPrefs().len ?? 0), new Promise<[]>((r) => setTimeout(() => r([]), 4000))])
           if (my === token) merge(online)
         } catch { /* unknown title: nothing to leave out */ }
         const op = skips.find((x) => group(x.kind) === 'op' && !x.est)
@@ -144,7 +167,8 @@
   }
 
   function teardown() {
-    cancelAnimationFrame(subRaf)
+    clearTimeout(subRaf)
+    clearInterval(healthTimer)
     try { hls?.destroy() } catch { /* already gone */ }
     try { dash?.destroy?.() } catch { /* already gone */ }
     try { jassub?.destroy?.() } catch { /* already gone */ }
@@ -228,21 +252,42 @@
         return
       } finally { clearInterval(poll) }
     }
-    setupSubs(v)
     let kind = v.local ? 'file' : streamKind(v.url)
     let converted = false
+    let convSubs: { url: string; label: string }[] = []
+    let pendingSubs: (() => Promise<{ url: string; label: string }[]>) | undefined
     if (kind === 'file' && (v.local || v.url.startsWith('http://127.0.0.1') || /\.(mkv|avi|mov|ts|wmv|flv)(\?|#|$)/i.test(v.url))) {
       // anything the built-in player can't decode (HEVC, AC3/DTS, ...) is converted on the fly
       swarm = 'Checking the video format…'
       try {
         const src = v.local && isMedia(v.url, 'klocal') ? await localPath(v.url) : v.url
-        const rel = src ? await api.transcodeOpen(src, v.local ? [] : v.headers) : null
+        const conv = src ? await api.transcodeOpen(src, v.local ? [] : v.headers) : null
         if (my !== token) return
-        if (rel) { v = { ...v, url: media('x', 'ktrans').replace(/x$/, rel), local: true }; kind = 'hls'; converted = true }
+        if (conv) {
+          const ktrans = (p: string) => media('x', 'ktrans').replace(/x$/, p)
+          v = { ...v, url: ktrans(conv.playlist), local: true }
+          const asTrack = (s: { label: string; path: string }) => ({ url: ktrans(s.path), label: s.label })
+          convSubs = conv.subs.map(asTrack)
+          const hdrs = v.local ? [] : headers
+          if (!convSubs.length && src) pendingSubs = async () => (await api.transcodeSubs(src, hdrs)).map(asTrack)
+          kind = 'hls'; converted = true
+        }
       } catch (e) {
         if (my === token) toast(`Couldn't convert this video: ${errText(e)}`, 'error', 6000)
       }
       swarm = ''
+    }
+    const want = subWant
+    subWant = undefined
+    setupSubs(v, want, convSubs)
+    if (pendingSubs) {
+      const chosen = subToken
+      pendingSubs().then((list) => {
+        if (my !== token || !list.length) return
+        // leave a choice the viewer made in the meantime alone, and just add the new tracks to the menu
+        if (subToken === chosen) setupSubs(v, want, list)
+        else tracks = [...tracks, ...list.map((s, i): SubTrack => ({ id: 'conv' + i, label: s.label, kind: 'ext', url: s.url, local: true }))]
+      }).catch(() => {})
     }
     try {
       if (kind === 'hls') {
@@ -255,15 +300,21 @@
             const heights = hls.levels.map((l: any, i: number) => ({ i, h: l.height || 0, b: l.bitrate || 0 }))
             levels = heights.sort((a: any, b: any) => b.h - a.h || b.b - a.b).map((x: any) => ({ id: x.i, label: x.h ? `${x.h}p` : `${Math.round(x.b / 1000)} kbps` }))
             level = -1
+            applyQualityPref()
             play()
           })
           hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
             audio = hls.audioTracks.map((t: any, i: number) => ({ id: i, label: t.name || t.lang || `Track ${i + 1}` }))
             audioSel = hls.audioTrack
+            applyAudioPref()
           })
           hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
             const embedded = hls.subtitleTracks.map((t: any, i: number): SubTrack => ({ id: 'hls' + i, label: t.name || t.lang || `Subtitles ${i + 1}`, kind: 'hls', idx: i }))
             tracks = [...tracks.filter((t) => t.kind !== 'hls'), ...embedded]
+            const want = embeddedWant
+            embeddedWant = undefined
+            const hit = want && want !== 'off' && subId === 'off' ? matchLabel(embedded.map((t: SubTrack) => t.label), want) : -1
+            if (hit >= 0) selectSub(embedded[hit].id)
           })
           hls.on(Hls.Events.ERROR, (_e: unknown, d: any) => {
             if (!d.fatal) return
@@ -300,6 +351,8 @@
             const at: any[] = mp.getTracksFor('audio') ?? []
             audio = at.map((t, i) => ({ id: i, label: (t.labels?.[0]?.text ?? t.lang ?? `Track ${i + 1}`) as string }))
             audioSel = Math.max(0, at.findIndex((t) => t === mp.getCurrentTrackFor('audio')))
+            applyAudioPref()
+            applyQualityPref()
           } catch { /* optional extras */ }
         })
         mp.on('error', (e: any) => fail(`The stream stopped (${e?.error?.message ?? 'dash error'}).`))
@@ -312,8 +365,8 @@
       if (my === token) fail(errText(e))
       return
     }
-    // downloaded files are served with CORS, so frames can be grabbed for screenshots
-    el.crossOrigin = v.local && isMedia(v.url, 'klocal') ? 'anonymous' : null
+    // every address Koma serves sends CORS headers, so the frame can be grabbed for screenshots and the sound can be boosted
+    el.crossOrigin = 'anonymous'
     el.src = v.local ? v.url : stream(v.url, headers)
     curSrc = { url: el.src, kind: 'file', headers: [], converted: false }
     el.load()
@@ -322,7 +375,7 @@
 
   function teardownEngines() {
     clearInterval(healthTimer)
-    cancelAnimationFrame(subRaf)
+    clearTimeout(subRaf)
     try { hls?.destroy() } catch { /* gone */ }
     try { dash?.destroy?.() } catch { /* gone */ }
     try { jassub?.destroy?.() } catch { /* gone */ }
@@ -352,7 +405,8 @@
   let watchedMarked = false
   async function saveResume() {
     if (!el || !key) return
-    if (el.currentTime > 3) { touch('anime', ctx?.media?.id); record(ctx?.media, chapter?.name ?? `Episode ${number}`, duration ? el.currentTime / duration : 0, { number, url: chapter?.url ?? '' }) }
+    // the episode on screen, not the index: that has already moved on when the player switches episodes
+    if (el.currentTime > 3) { touch('anime', ctx?.media?.id); record(ctx?.media, shown.name || `Episode ${shown.number}`, duration ? el.currentTime / duration : 0, { number: shown.number, url: shown.url }) }
     const t = el.currentTime
     try {
       if (ended || (duration > 60 && t / duration >= 0.97)) await api.resumeClear(key)
@@ -381,11 +435,23 @@
 
   // ================= subtitles =================
 
-  function setupSubs(v: PVideo) {
-    const ext = (v.subtitles ?? []).map((s, i): SubTrack => ({ id: 'ext' + i, label: s.label || `Subtitles ${i + 1}`, kind: 'ext', url: s.url }))
+  /** `want` is the viewer's remembered choice: 'off', a track label, or undefined for the default language. */
+  function setupSubs(v: PVideo, want?: string, extra: { url: string; label: string }[] = []) {
+    const ext: SubTrack[] = [
+      ...(v.subtitles ?? []).map((s, i): SubTrack => ({ id: 'ext' + i, label: s.label || `Subtitles ${i + 1}`, kind: 'ext', url: s.url })),
+      ...extra.map((s, i): SubTrack => ({ id: 'conv' + i, label: s.label, kind: 'ext', url: s.url, local: true })),
+    ]
     tracks = [...tracks.filter((t) => t.kind === 'file'), ...ext]
     subId = 'off'
-    // pick the preferred language when the stream offers it
+    embeddedWant = undefined
+    if (want === 'off') return
+    if (want !== undefined) {
+      const hit = matchLabel(tracks.map((t) => t.label), want)
+      if (hit >= 0) { selectSub(tracks[hit].id); return }
+      // not in this stream's list: it may be one of the stream's own tracks, which show up later
+      embeddedWant = want
+    }
+    // otherwise pick the preferred language when the stream offers it
     if (playerPrefs.subDefault) {
       const hit = ext.find((t) => labelMatches(t.label, playerPrefs.subLang)) ?? (ext.length === 1 ? ext[0] : undefined)
       if (hit) selectSub(hit.id)
@@ -397,7 +463,7 @@
     subId = id
     subHtml = []
     cues = []
-    cancelAnimationFrame(subRaf)
+    clearTimeout(subRaf)
     try { await jassub?.destroy?.() } catch { /* gone */ }
     jassub = null
     if (el) for (const t of Array.from(el.textTracks)) if (t.mode === 'showing') t.mode = 'hidden'
@@ -408,14 +474,20 @@
       if (t.kind === 'hls') {
         hls.subtitleTrack = t.idx
         hls.subtitleDisplay = true
-        await new Promise((r) => setTimeout(r, 300))
-        const tt = Array.from(el!.textTracks).find((x) => x.kind === 'subtitles' || x.kind === 'captions')
-        if (!tt) return
+        const tt = await findTextTrack(my)
+        if (!tt) {
+          if (my === subToken) { toast('Couldn’t show those subtitles.', 'error', 4000); subId = 'off' }
+          return
+        }
         tt.mode = 'hidden'
-        tt.oncuechange = () => { subHtml = Array.from(tt.activeCues ?? []).map((c: any) => cleanCueText(c.text)) }
+        // read the cues here rather than from the browser, so the subtitle delay applies to them as well
+        loopSubs(() => {
+          const at = (el?.currentTime ?? 0) - subDelay
+          return Array.from(tt.cues ?? []).filter((c: any) => c.startTime <= at && c.endTime > at).map((c: any) => cleanCueText(c.text))
+        })
         return
       }
-      const text = t.text ?? (await (await fetch(videos[vIdx].local ? t.url! : stream(t.url!, videos[vIdx].headers))).text())
+      const text = t.text ?? (await (await fetch(t.local || videos[vIdx].local ? t.url! : stream(t.url!, videos[vIdx].headers))).text())
       if (my !== subToken) return
       const fmt = sniffFormat(text, t.url ?? '')
       if (fmt === 'ass') {
@@ -433,14 +505,32 @@
     }
   }
 
-  function loopSubs() {
-    cancelAnimationFrame(subRaf)
+  /** hls.js adds its subtitle text track a moment after a track is picked, so look for it for a few seconds. */
+  async function findTextTrack(my: number): Promise<TextTrack | undefined> {
+    for (let i = 0; i < 30; i++) {
+      if (my !== subToken) return undefined
+      const tt = Array.from(el?.textTracks ?? []).find((x) => x.kind === 'subtitles' || x.kind === 'captions')
+      if (tt) return tt
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    return undefined
+  }
+
+  /** A choice the viewer makes by hand. Remembered for this show, except files they picked for one episode. */
+  function chooseSub(id: string) {
+    selectSub(id)
+    const t = tracks.find((x) => x.id === id)
+    if (t?.kind === 'file') return
+    rememberShow({ sub: id === 'off' || !t ? 'off' : t.label })
+  }
+
+  /** Keeps the subtitle lines in step with the picture, ten times a second. `source` gives the lines for "now". */
+  function loopSubs(source?: () => string[]) {
+    clearTimeout(subRaf)
     const tick = () => {
-      if (el && cues.length) {
-        const a = activeAt(cues, el.currentTime - subDelay).map((c) => c.html)
-        if (a.join('|') !== subHtml.join('|')) subHtml = a
-      }
-      subRaf = requestAnimationFrame(tick)
+      const a = source ? source() : el && cues.length ? activeAt(cues, el.currentTime - subDelay).map((c) => c.html) : null
+      if (a && a.join('|') !== subHtml.join('|')) subHtml = a
+      subRaf = window.setTimeout(tick, 100)
     }
     tick()
   }
@@ -458,6 +548,7 @@
 
   function nudgeDelay(d: number) {
     subDelay = Math.round((subDelay + d) * 10) / 10
+    rememberShow({ subDelay })
     if (jassub) jassub.timeOffset = -subDelay
     say(`Subtitle delay ${subDelay >= 0 ? '+' : ''}${subDelay.toFixed(1)} s`)
   }
@@ -480,8 +571,33 @@
   // playerPrefs is the only place volume and mute live. The <video> element is written from it, never read back.
   function applyAudio() {
     if (!el) return
-    el.volume = playerPrefs.volume
-    el.muted = playerPrefs.muted
+    if (boostGain) {
+      // boost goes through Web Audio: the element stays at full and the gain does the level and the mute
+      el.volume = 1
+      el.muted = false
+      boostGain.gain.value = (playerPrefs.muted ? 0 : playerPrefs.volume) * playerPrefs.boost
+    } else {
+      el.volume = playerPrefs.volume
+      el.muted = playerPrefs.muted
+      if (playerPrefs.boost > 1) enableBoost()
+    }
+  }
+  /** Adds a gain stage after the video's sound, so volume can go past the normal top. Created once per video element. */
+  function enableBoost() {
+    if (!el || boostGain) return
+    try {
+      const AC = window.AudioContext ?? (window as any).webkitAudioContext
+      boostCtx = new AC()
+      const source = boostCtx!.createMediaElementSource(el)
+      boostGain = boostCtx!.createGain()
+      source.connect(boostGain).connect(boostCtx!.destination)
+      void boostCtx!.resume().catch(() => {})
+      applyAudio()
+    } catch {
+      playerPrefs.boost = 1
+      savePlayerPrefs()
+      toast('Couldn’t turn on the boost for this video.', 'error', 4000)
+    }
   }
   // If the engine decoded no audio bytes after a few seconds of playback, say so: it separates "this stream has no usable audio" from "output is muted outside the app".
   let audioTimer = 0
@@ -495,11 +611,21 @@
   }
   function setVolume(v: number) {
     if (!el) return
-    playerPrefs.volume = Math.min(1, Math.max(0, v))
+    playerPrefs.volume = stepVolume(v, 0)
     playerPrefs.muted = playerPrefs.volume === 0
     applyAudio()
     savePlayerPrefs()
     say(`Volume ${Math.round(playerPrefs.volume * 100)}%`)
+  }
+  /** Keys and the wheel. Going up from mute brings the sound back at the level it was, plus the step. */
+  function nudgeVolume(d: number) {
+    if (!el) return
+    const v = stepVolume(playerPrefs.volume, d)
+    playerPrefs.volume = v
+    playerPrefs.muted = v === 0 || (d < 0 && playerPrefs.muted)
+    applyAudio()
+    savePlayerPrefs()
+    say(playerPrefs.muted ? 'Muted' : `Volume ${Math.round(v * 100)}%`)
   }
   function toggleMute() {
     if (!el) return
@@ -516,7 +642,15 @@
     savePlayerPrefs()
     say(`Speed ${speed}×`)
   }
+  /** A single click waits a beat, so a double click can cancel it instead of pausing and then resuming. */
+  function onPictureClick() {
+    if (menu !== 'none') { menu = 'none'; return }
+    if (playerPrefs.dblClick === 'none') { toggle(); return }
+    clearTimeout(clickTimer)
+    clickTimer = window.setTimeout(toggle, 220)
+  }
   function onDblClick() {
+    clearTimeout(clickTimer)
     if (playerPrefs.dblClick === 'fullscreen') toggleFullscreen()
     else if (playerPrefs.dblClick === 'play') toggle()
   }
@@ -569,19 +703,20 @@
         listen('pip-ready', () => res()).then((f) => pipOffs.push(f))
         setTimeout(() => rej(new Error('The mini player window didn’t start')), 10000)
       })
-      pipOffs.push(await listen<{ time: number; ended: boolean; back: boolean; sub?: string }>('pip-closed', (e) => {
+      pipOffs.push(await listen<{ time: number; ended: boolean; back: boolean; sub?: string; volume?: number }>('pip-closed', (e) => {
         pipOpen = false
         invoke('pip_close').catch(() => {})
         pipOffs.forEach((f) => f()); pipOffs = []
         if (!el) return
-        if (e.payload.sub !== undefined && e.payload.sub !== subId) selectSub(e.payload.sub) // keep the track picked in the mini player
-        if (e.payload.ended && duration) seekTo(duration - 0.5)
+        if (e.payload.sub !== undefined && e.payload.sub !== subId) chooseSub(e.payload.sub) // keep the track picked in the mini player
+        if (typeof e.payload.volume === 'number' && e.payload.volume !== (playerPrefs.muted ? 0 : playerPrefs.volume)) setVolume(e.payload.volume)
+        if (e.payload.ended && duration) { seekTo(duration - 0.5); onEnded() } // finished in the mini player: same as finishing here
         else if (!e.payload.back) { seekTo(e.payload.time); onclose() } // closed the mini player: done watching, keep the position
         else { seekTo(e.payload.time); play() }
       }))
       await invoke('pip_open')
       await ready
-      await emit('pip-init', { ...src, tracks: $state.snapshot(tracks), subId, subDelay, subStyle, subBg: playerPrefs.subBg, subLocal: !!videos[vIdx]?.local, time: at, paused: wasPaused, title: `${ctx.title} · ${chapter?.name ?? ''}`, rate: speed, volume: playerPrefs.muted ? 0 : playerPrefs.volume })
+      await emit('pip-init', { ...src, tracks: $state.snapshot(tracks), subId, subDelay, subStyle, subBg: playerPrefs.subBg, subLocal: !!videos[vIdx]?.local, time: at, paused: wasPaused, title: `${ctx.title} · ${chapter?.name ?? ''}`, rate: speed, volume: playerPrefs.muted ? 0 : playerPrefs.volume, arrow: playerPrefs.arrowSeconds, skip: playerPrefs.skipSeconds })
       el.pause()
       pipOpen = true
     } catch (e) {
@@ -598,6 +733,7 @@
         if (id !== -1) dash.setRepresentationForTypeByIndex?.('video', id)
       }
     } catch { /* keep playing at what we have */ }
+    rememberShow({ quality: id === -1 ? 'Auto' : (levels.find((l) => l.id === id)?.label ?? 'Auto') })
   }
   function setAudio(i: number) {
     audioSel = i
@@ -605,12 +741,32 @@
       if (hls) hls.audioTrack = i
       else if (dash) dash.setCurrentTrack(dash.getTracksFor('audio')[i])
     } catch { /* keep the current track */ }
+    const label = audio.find((a) => a.id === i)?.label
+    if (label) rememberShow({ audio: label })
+  }
+  /** Picks the picture size this show had last time, if this stream has it; otherwise Auto. */
+  function applyQualityPref() {
+    const want = showPrefs().quality
+    if (!want || levels.length === 0) return
+    if (want === 'Auto') { if (level !== -1) setLevel(-1); return }
+    const hit = matchLabel(levels.map((l) => l.label), want)
+    if (hit >= 0 && levels[hit].id !== level) setLevel(levels[hit].id)
+  }
+  /** Picks the audio language this show had last time, if this stream has it. */
+  function applyAudioPref() {
+    const hit = matchLabel(audio.map((a) => a.label), showPrefs().audio)
+    if (hit >= 0 && audio[hit].id !== audioSel) setAudio(audio[hit].id)
   }
   function switchSource(i: number) {
     if (i === vIdx) return
-    resumeAt = el?.currentTime ?? 0
     vIdx = i
     remembered = false
+    retryAttach()
+  }
+  /** Starts the same episode again from where it was, keeping the subtitle choice the viewer is watching with. */
+  function retryAttach() {
+    if (el && el.readyState > 0 && el.currentTime > 0) resumeAt = el.currentTime
+    subWant = currentSubLabel()
     const my = ++token
     attach(my)
   }
@@ -618,7 +774,7 @@
     const s = activeSkip
     if (s) { seekTo(s.end); say(skipLabel(s)) } else { seekBy(85) }
   }
-  const go = (d: number) => { const n = index + d; if (n >= 0 && n < chapters.length) index = n }
+  const go = (d: number) => { const n = index + d; if (n >= 0 && n < chapters.length) { advanced = d === -1; index = n } }
 
   // Shortly before the episode ends (or its ending credits begin, when the source or AniSkip knows when), line up
   // the next one so it is ready the moment this one finishes.
@@ -635,9 +791,19 @@
     if (inEnding || time >= Math.max(60, endsAt - WARM_LEAD)) { warmedFor = index; warmNext(ctx, index - 1) }
   })
 
-  function cancelUpNext() { clearTimeout(upNextTimer); upNext = null }
+  function cancelUpNext() { clearInterval(upNextTimer); upNextTimer = undefined; upNext = null }
+  /** The "Next episode in N" countdown. Only starts when the viewer has turned autoplay on. */
+  const UP_NEXT_FROM = 8
+  function startUpNext() {
+    cancelUpNext()
+    upNext = UP_NEXT_FROM
+    upNextTimer = window.setInterval(() => {
+      const s = countdownStep(upNext)
+      upNext = s.next
+      if (s.fire) { cancelUpNext(); go(-1) }
+    }, 1000)
+  }
   async function onEnded() {
-    const nextCardShown = nextCard // was the "up next" card showing as the episode ran out?
     ended = true
     playing = false
     await saveResume()
@@ -645,8 +811,7 @@
     if (!hasNext) return
     let auto = false
     try { auto = (await api.settingGet('autoplay_next')) === '1' } catch { /* off */ }
-    // the ending ran to the very end, or autoplay is on: no waiting, straight to the next episode
-    if (auto || nextCardShown) go(-1)
+    if (auto) startUpNext()
   }
   let nextDismissed = $state(false)
   const nextCard = $derived(
@@ -753,11 +918,45 @@
   function onMeta() {
     if (!el) return
     duration = Number.isFinite(el.duration) ? el.duration : 0
+    // remembered so the next episode's openings can be looked up before its stream starts
+    if (duration > 0) rememberShow({ len: Math.round(duration) })
     el.playbackRate = speed
     // direct files and DASH start from the saved point here; HLS was told where to start
     if (!hls && resumeAt > 5 && el.currentTime < 1 && duration > resumeAt + 10) el.currentTime = resumeAt
     // online skip databases match on the episode's length, so ask once it is known
     if (duration > 0 && !skipsRequested) { skipsRequested = true; loadOnlineSkips(token) }
+  }
+
+  /** A direct file that stops coming can hang without an error. After a while, reconnect from where it stopped. */
+  function armStall() {
+    if (stallTimer || !el || curSrc?.kind !== 'file') return // HLS and DASH recover on their own
+    stallTimer = window.setTimeout(() => {
+      stallTimer = undefined
+      if (!el || !buffering || !shouldReconnect(STALL_MS, stallRetries, el.paused)) return
+      stallRetries++
+      say('Connection stalled. Reconnecting…')
+      retryAttach()
+    }, STALL_MS)
+  }
+  function disarmStall() {
+    clearTimeout(stallTimer)
+    stallTimer = undefined
+  }
+  /** Offers to ignore the saved position for a little while after playback starts from it. */
+  function offerStartOver() {
+    if (!offerAt) return
+    startOverAt = offerAt
+    offerAt = 0
+    clearTimeout(startOverTimer)
+    startOverTimer = window.setTimeout(() => (startOverAt = null), 12000)
+  }
+  function startOver() {
+    clearTimeout(startOverTimer)
+    startOverAt = null
+    resumeAt = 0
+    api.resumeClear(key).catch(() => {})
+    seekTo(0)
+    say('Starting from the beginning')
   }
 
   function onError() {
@@ -782,6 +981,8 @@
     hoverAt = frac(e) * duration
     if (seeking) time = hoverAt
   }
+  // a drag that the system cancels must not leave the clock frozen
+  function barCancel() { seeking = false }
   function barUp(e: PointerEvent) {
     if (!seeking) return
     seeking = false
@@ -793,7 +994,10 @@
   function onKey(e: KeyboardEvent) {
     if (pipOpen) return // the app is in front; keys belong to it
     const t = e.target as HTMLElement | null
-    if (t && (t.tagName === 'INPUT' && (t as HTMLInputElement).type !== 'range' || t.tagName === 'TEXTAREA')) return
+    // text fields keep every key; a focused slider keeps only the keys that move it
+    const slider = t instanceof HTMLInputElement && t.type === 'range'
+    if (slider && /^(Arrow|Home|End|Page)/.test(e.key)) return
+    if (!slider && t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return
     const id = actionFor('player', e)
     if (!id) return
     // a few keys only mean something in some states; otherwise they keep their normal job
@@ -806,7 +1010,6 @@
   /** Every player command, from a key press or the right-click menu. */
   function run(id: string) {
     wake()
-    const vol = () => (playerPrefs.muted ? 0 : playerPrefs.volume)
     switch (id) {
       case 'p-close':
         if (menu !== 'none') menu = 'none'
@@ -821,12 +1024,12 @@
       case 'p-skip-fwd': seekBy(playerPrefs.skipSeconds); break
       case 'p-skip-back': seekBy(-playerPrefs.skipSeconds); break
       case 'p-shot': shot(); break
-      case 'p-vol-up': setVolume(vol() + 0.05); break
-      case 'p-vol-down': setVolume(vol() - 0.05); break
+      case 'p-vol-up': nudgeVolume(0.05); break
+      case 'p-vol-down': nudgeVolume(-0.05); break
       case 'p-mute': toggleMute(); break
       case 'p-fullscreen': toggleFullscreen(); break
       case 'p-pip': pip(); break
-      case 'p-subs': selectSub(subId === 'off' ? (tracks[0]?.id ?? 'off') : 'off'); say(subId === 'off' ? 'Subtitles on' : 'Subtitles off'); break
+      case 'p-subs': chooseSub(subId === 'off' ? (tracks[0]?.id ?? 'off') : 'off'); say(subId === 'off' ? 'Subtitles off' : 'Subtitles on'); break
       case 'p-speed-up': setSpeed(speed + 0.25); break
       case 'p-speed-down': setSpeed(speed - 0.25); break
       case 'p-speed-reset': setSpeed(1); break
@@ -853,7 +1056,7 @@
     if (playerPrefs.wheel === 'none') return
     e.preventDefault()
     if (playerPrefs.wheel === 'seek') seekBy(e.deltaY < 0 ? playerPrefs.arrowSeconds : -playerPrefs.arrowSeconds)
-    else setVolume((playerPrefs.muted ? 0 : playerPrefs.volume) + (e.deltaY < 0 ? 0.05 : -0.05))
+    else nudgeVolume(e.deltaY < 0 ? 0.05 : -0.05)
   }
 
   // ================= lifecycle =================
@@ -875,7 +1078,15 @@
       saveResume()
       teardown()
       token++
-      if ('mediaSession' in navigator) navigator.mediaSession.metadata = null
+      clearTimeout(sleepTimer); clearTimeout(chromeTimer); clearTimeout(osdTimer); clearTimeout(clickTimer)
+      clearTimeout(stallTimer); clearTimeout(startOverTimer); cancelUpNext()
+      pipOffs.forEach((f) => f()); pipOffs = []
+      if ('mediaSession' in navigator) {
+        navigator.mediaSession.metadata = null
+        for (const a of ['play', 'pause', 'seekbackward', 'seekforward', 'nexttrack', 'previoustrack'] as const) navigator.mediaSession.setActionHandler(a, null)
+      }
+      boostCtx?.close().catch(() => {})
+      boostCtx = null; boostGain = null
     }
   })
 
@@ -914,11 +1125,11 @@
   <!-- svelte-ignore a11y_media_has_caption -->
   <video bind:this={el} playsinline preload="auto"
     ontimeupdate={onTime} onloadedmetadata={onMeta} onprogress={onTime} onerror={onError}
-    onplay={() => { playing = true; ended = false; touch('anime', ctx?.media?.id); if (!fsTried && playerPrefs.autoFullscreen) { fsTried = true; toggleFullscreen() } }} onpause={() => { playing = false; saveResume() }}
-    onplaying={() => { buffering = false; playing = true; fromSaved = false; applyAudio(); audioCheck(); if (!remembered) { remembered = true; rememberStream(key, videos, vIdx, via) } }} onwaiting={() => (buffering = true)} oncanplay={() => (buffering = false)}
+    onplay={() => { playing = true; ended = false; cancelUpNext(); touch('anime', ctx?.media?.id); if (!fsTried && playerPrefs.autoFullscreen) { fsTried = true; toggleFullscreen() } }} onpause={() => { playing = false; saveResume() }}
+    onplaying={() => { buffering = false; playing = true; fromSaved = false; disarmStall(); offerStartOver(); applyAudio(); audioCheck(); if (!remembered) { remembered = true; rememberStream(key, videos, vIdx, via) } }} onwaiting={() => { buffering = true; armStall() }} oncanplay={() => { buffering = false; disarmStall() }}
     onseeked={onTime} onended={onEnded} ondurationchange={onMeta}
     style:filter={picture}
-    onclick={() => { if (menu !== 'none') menu = 'none'; else toggle() }} ondblclick={onDblClick}></video>
+    onclick={onPictureClick} ondblclick={onDblClick}></video>
 
   <div class="subs" class:lifted={chrome || !playing} data-bg={playerPrefs.subBg} aria-live="off">
     {#each subHtml as h}<p>{@html h}</p>{/each}
@@ -936,7 +1147,7 @@
       <Icon name="alert" size={30} />
       <p class="selectable">{error}</p>
       <div class="row">
-        <button class="btn" onclick={() => { const my = ++token; resumeAt = time; attach(my) }}><Icon name="refresh" size={16} /> Try again</button>
+        <button class="btn" onclick={retryAttach}><Icon name="refresh" size={16} /> Try again</button>
         {#if videos.length > 1}
           <button class="btn" onclick={() => switchSource((vIdx + 1) % videos.length)}>Try another source ({videos[(vIdx + 1) % videos.length].quality || 'next'})</button>
         {/if}
@@ -949,7 +1160,7 @@
 
   {#if ended && !upNext && !error}
     <div class="end">
-      <button class="btn" onclick={() => { seekTo(0); play() }}><Icon name="replay" size={16} /> Watch again</button>
+      <button class="btn" onclick={() => { cancelUpNext(); seekTo(0); play() }}><Icon name="replay" size={16} /> Watch again</button>
       {#if hasNext}<button class="btn primary" onclick={() => go(-1)}>Next episode <Icon name="forward" size={16} /></button>{/if}
     </div>
   {/if}
@@ -967,10 +1178,14 @@
 
   {#if upNext !== null}
     <div class="end up">
-      <span>Next episode in {upNext}</span>
+      <span>Up next in {upNext} s</span>
       <button class="btn" onclick={cancelUpNext}>Cancel</button>
       <button class="btn primary" onclick={() => { cancelUpNext(); go(-1) }}>Play now</button>
     </div>
+  {/if}
+
+  {#if startOverAt !== null && !error}
+    <button class="startover" onclick={startOver}><Icon name="replay" size={16} /> Start over</button>
   {/if}
 
   {#if activeSkip && !error}
@@ -991,7 +1206,7 @@
 
   <div class="bottom" class:hide={!chrome && playing} onmousedown={(e) => { if (!(e.target as HTMLElement).closest('input')) e.preventDefault() }}>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="seek" bind:this={bar} onpointerdown={barDown} onpointermove={barMove} onpointerup={barUp} onpointerleave={() => (hoverAt = null)}
+    <div class="seek" bind:this={bar} onpointerdown={barDown} onpointermove={barMove} onpointerup={barUp} onpointerleave={() => (hoverAt = null)} onpointercancel={barCancel} onlostpointercapture={barCancel}
       role="slider" tabindex="-1" aria-label="Seek" aria-valuemin="0" aria-valuemax={Math.round(duration)} aria-valuenow={Math.round(time)} aria-valuetext={clock(time)}>
       <div class="track">
         <div class="buf" style="width: {pct(bufferedTo)}"></div>
@@ -1047,6 +1262,12 @@
           <h4>Audio</h4>
           <ul>{#each audio as a}<li><button class:on={audioSel === a.id} onclick={() => setAudio(a.id)}>{a.label}</button></li>{/each}</ul>
         {/if}
+        <h4>Loudness</h4>
+        <div class="seg2">
+          {#each [[1, '100%'], [1.5, '150%'], [2, '200%']] as [v, l]}
+            <button class:on={playerPrefs.boost === v} onclick={() => { playerPrefs.boost = v as 1; savePlayerPrefs(); applyAudio() }}>{l}</button>
+          {/each}
+        </div>
         <h4>Picture</h4>
         <div class="seg2">
           <button class:on={playerPrefs.fit === 'contain'} onclick={() => { playerPrefs.fit = 'contain'; savePlayerPrefs() }}>Fit</button>
@@ -1065,8 +1286,8 @@
       {:else if menu === 'subs'}
         <h4>Subtitles</h4>
         <ul>
-          <li><button class:on={subId === 'off'} onclick={() => selectSub('off')}>Off</button></li>
-          {#each tracks as t}<li><button class:on={subId === t.id} onclick={() => selectSub(t.id)}>{t.label}</button></li>{/each}
+          <li><button class:on={subId === 'off'} onclick={() => chooseSub('off')}>Off</button></li>
+          {#each tracks as t}<li><button class:on={subId === t.id} onclick={() => chooseSub(t.id)}>{t.label}</button></li>{/each}
         </ul>
         <label class="file btn">Add a subtitle file…<input type="file" accept=".srt,.vtt,.ass,.ssa,text/*" onchange={addSubFile} hidden /></label>
         <h4>Timing</h4>
@@ -1157,6 +1378,12 @@
     border-radius: var(--radius); border: 1px solid oklch(1 0 0 / 0.5); background: oklch(0 0 0 / 0.72); color: #fff; font-weight: 600; cursor: pointer; backdrop-filter: blur(6px);
   }
   .skip:hover { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .startover {
+    animation: slidein 0.35s var(--ease) both;
+    position: absolute; left: var(--s5); bottom: 110px; z-index: 5; display: flex; align-items: center; gap: var(--s2); height: 2.4rem; padding: 0 var(--s4);
+    border-radius: var(--radius); border: 1px solid oklch(1 0 0 / 0.5); background: oklch(0 0 0 / 0.72); color: #fff; font-weight: 600; cursor: pointer; backdrop-filter: blur(6px);
+  }
+  .startover:hover { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
   kbd { font-family: var(--font-legend); font-size: 0.68rem; border: 1px solid oklch(1 0 0 / 0.4); border-radius: 4px; padding: 0 5px; opacity: 0.8; }
   .top, .bottom { position: absolute; left: 0; right: 0; z-index: 6; transition: opacity 0.2s, transform 0.2s; }
   .top { top: 0; display: flex; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4) var(--s6); background: linear-gradient(oklch(0 0 0 / 0.78), oklch(0 0 0 / 0)); }

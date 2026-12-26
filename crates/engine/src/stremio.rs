@@ -13,10 +13,15 @@ use std::time::Duration;
 
 const CINEMETA: &str = "https://v3-cinemeta.strem.io";
 
+/// Every connection and redirect is checked against the same policy as extension requests, so an addon
+/// can't redirect the app to a local service.
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
+        .connect_timeout(Duration::from_secs(10))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .dns_resolver(std::sync::Arc::new(koma_ext::net::SafeResolver(koma_ext::net::NetPolicy::app())))
+        .redirect(koma_ext::net::redirect_policy(koma_ext::net::NetPolicy::app()))
         .build()
         .unwrap_or_default()
 }

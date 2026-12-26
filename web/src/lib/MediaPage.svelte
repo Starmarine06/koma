@@ -289,7 +289,7 @@
           <select class="field" bind:value={srcId} aria-label="Source">
             {#each mine as s}<option value={s.id}>{s.name} ({s.lang})</option>{/each}
           </select>
-          <input class="field" bind:value={q} placeholder="Title to search for" onkeydown={(e) => e.key === 'Enter' && find()} />
+          <input class="field" bind:value={q} placeholder="Title to search for" aria-label="Title to search for" onkeydown={(e) => e.key === 'Enter' && find()} />
           <button class="btn primary" onclick={find} disabled={searching}><Icon name="browse" size={16} /> {searching ? 'Searching…' : 'Find'}</button>
         </div>
         {#if searchError}

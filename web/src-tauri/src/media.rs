@@ -251,6 +251,38 @@ pub(crate) fn cache_put(key: String, ctype: String, fin: String, body: Vec<u8>) 
     }
 }
 
+/// Where the bytes of a chunk that starts at `begin` fall inside the wanted window `start..=last`.
+pub(crate) fn window_of(begin: u64, len: usize, start: u64, last: u64) -> std::ops::Range<usize> {
+    let len64 = len as u64;
+    let from = start.saturating_sub(begin).min(len64) as usize;
+    let upto = if last < begin { 0 } else { (last - begin + 1).min(len64) as usize };
+    from..upto.max(from)
+}
+
+/// The bytes `start..=end` of a response that ignored the Range header, read only as far as needed.
+/// Returns the slice and the full length when the server said it.
+pub(crate) async fn read_window(
+    r: reqwest::Response,
+    start: u64,
+    end: Option<u64>,
+) -> Result<(Vec<u8>, Option<u64>), reqwest::Error> {
+    use futures_util::StreamExt;
+    let total = r.content_length();
+    let last = end.unwrap_or(u64::MAX).min(start.saturating_add(CHUNK - 1));
+    let mut out = Vec::new();
+    let mut pos = 0u64;
+    let mut body = r.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        out.extend_from_slice(&chunk[window_of(pos, chunk.len(), start, last)]);
+        pos += chunk.len() as u64;
+        if pos > last {
+            break;
+        }
+    }
+    Ok((out, total))
+}
+
 /// kstream://localhost/<encoded url>?h=<encoded json headers>
 /// Fetches video, playlists, segments and subtitles for the player with the headers the source asked for
 /// (a Referer, for example, which a web page can't set itself). Answers ranges in slices.
@@ -340,6 +372,26 @@ pub async fn serve_stream(
     if want.is_none() && r.content_length().is_some_and(|l| l > MAX_BODY) {
         return bare(413);
     }
+    if let (Some((start, end)), 200) = (want, status) {
+        // the server ignored the range: read only as far as the slice goes instead of the whole file
+        let Ok((slice, total)) = read_window(r, start, end).await else {
+            return bare(502);
+        };
+        if slice.is_empty() {
+            return bare(416);
+        }
+        let last = start + slice.len() as u64 - 1;
+        let total = total.map_or("*".to_owned(), |t| t.to_string());
+        return cors(tauri::http::Response::builder())
+            .status(206)
+            .header("Content-Type", ctype)
+            .header("Accept-Ranges", "bytes")
+            .header("Cache-Control", "no-store")
+            .header("X-Final-Url", final_url)
+            .header("Content-Range", format!("bytes {start}-{last}/{total}"))
+            .body(slice)
+            .unwrap();
+    }
     let Ok(body) = r.bytes().await else {
         return bare(502);
     };
@@ -351,23 +403,6 @@ pub async fn serve_stream(
         .header("X-Final-Url", final_url);
     match (want, status, upstream_range) {
         (Some(_), 206, Some(cr)) => out = out.status(206).header("Content-Range", cr),
-        (Some((start, end)), 200, _) => {
-            // the server ignored the range and sent everything: slice it ourselves when that is sane
-            let total = body.len() as u64;
-            if total > MAX_BODY || start >= total {
-                return bare(416);
-            }
-            let last = end
-                .unwrap_or(u64::MAX)
-                .min(total - 1)
-                .min(start + CHUNK - 1);
-            let slice = body[start as usize..=last as usize].to_vec();
-            return out
-                .status(206)
-                .header("Content-Range", format!("bytes {start}-{last}/{total}"))
-                .body(slice)
-                .unwrap();
-        }
         _ => {
             if want.is_none() {
                 cache_put(ckey, ctype_for_cache, final_for_cache, body.to_vec());
@@ -437,6 +472,18 @@ mod tests {
         assert_eq!((r.status().as_u16(), r.body().len()), (200, 1000));
         assert_eq!(r.headers()["content-type"], "video/mp4");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn window_takes_only_the_asked_bytes() {
+        // a 10-byte chunk that starts at offset 0, asked for bytes 4..=6
+        assert_eq!(window_of(0, 10, 4, 6), 4..7);
+        // the next chunk starts at 10 and the window ends inside it
+        assert_eq!(window_of(10, 10, 4, 14), 0..5);
+        // a chunk entirely before the window contributes nothing
+        assert_eq!(window_of(0, 10, 20, 30), 10..10);
+        // a chunk entirely after the window contributes nothing
+        assert_eq!(window_of(30, 10, 4, 6), 0..0);
     }
 
     #[test]

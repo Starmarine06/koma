@@ -8,25 +8,33 @@
   import { openMedia, go } from './nav.svelte'
   import { errText } from './util'
   import { byRecent } from './recent.svelte'
-  import { recentOf } from './history.svelte'
+  import { recentOf, dismissContinue, dismissedAfter } from './history.svelte'
   import { playCard } from './playback.svelte'
+  import { behavior } from './behavior.svelte'
+  import { isHidden } from './hidden.svelte'
 
   let trend = $state<api.Media[]>([])
   let tErr = $state('')
   let tLoading = $state(true)
-  $effect(() => {
+  function loadTrend() {
+    tErr = ''
+    tLoading = true
     api.trending('anime').then((r) => (trend = r)).catch((e) => (tErr = errText(e))).finally(() => (tLoading = false))
-  })
+  }
+  $effect(() => { loadTrend() })
 
   const hour = new Date().getHours()
   const greeting = hour < 5 ? 'Still up' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening'
-  const hero = $derived(trend[0])
-  const rest = $derived(trend.slice(1))
+  const shownTrend = $derived(trend.filter((m) => !isHidden(m.kind, m.id)))
+  const hero = $derived(shownTrend[0])
+  const rest = $derived(shownTrend.slice(1))
   const done = (k: 'anime' | 'manga', id: number) => session.lists.some((e) => e.media.id === id && e.media.kind === k && e.status === 'COMPLETED')
   const watched = $derived(recentOf('anime').filter((e) => !done('anime', e.id)))
   const read = $derived(recentOf('manga').filter((e) => !done('manga', e.id)))
-  const current = $derived(byRecent(session.lists.filter((e) => e.status === 'CURRENT' && e.media.kind === 'anime')))
-  const reading = $derived(byRecent(session.lists.filter((e) => e.status === 'CURRENT' && e.media.kind === 'manga')))
+  // titles from AniList only come back after AniList records something newer than the dismissal
+  const fromList = (e: { media: { id: number; kind: api.Kind }; updated?: number }) => !dismissedAfter(e.media.kind, e.media.id, (e.updated ?? 0) * 1000)
+  const current = $derived(byRecent(session.lists.filter((e) => e.status === 'CURRENT' && e.media.kind === 'anime' && fromList(e))))
+  const reading = $derived(byRecent(session.lists.filter((e) => e.status === 'CURRENT' && e.media.kind === 'manga' && fromList(e))))
   const steps = $derived([
     { done: !!session.user, text: 'Sign in to AniList so your lists and progress show up', go: 'settings' as const, label: 'Sign in' },
     { done: data.sources.length > 0, text: 'Add a source repo and install a source', go: 'settings' as const, label: 'Add a source' },
@@ -45,7 +53,7 @@
         <span class="legend tag">Trending now</span>
         <h2>{hero.title}</h2>
         <div class="acts">
-          <button class="go" onclick={() => openMedia(hero.id, hero.kind)} aria-label="Open {hero.title}"><Icon name="play" size={22} /></button>
+          <button class="go" onclick={() => playCard(hero.id, hero.kind, hero.title, hero.cover_url)} aria-label="Play {hero.title}" title="Play"><Icon name="play" size={22} /></button>
           <button class="btn" onclick={() => openMedia(hero.id, hero.kind)}>Details</button>
           <button class="btn ghost" onclick={() => go('discover')}>More to watch</button>
         </div>
@@ -73,7 +81,7 @@
         <h2 class="sec legend">Continue watching</h2>
         <div class="shelf">
           {#each watched as e (e.kind + e.id)}
-            <Label mid={e.id} mkind={e.kind} title={e.title} image={e.cover} caption={e.label} fraction={e.fraction} onopen={() => openMedia(e.id, e.kind)} onplay={() => playCard(e.id, e.kind, e.title, e.cover)} />
+            <Label mid={e.id} mkind={e.kind} title={e.title} image={e.cover} caption={e.label} fraction={e.fraction} onopen={() => openMedia(e.id, e.kind)} onplay={() => playCard(e.id, e.kind, e.title, e.cover)} onremove={() => dismissContinue(e.kind, e.id)} />
           {/each}
         </div>
       </section>
@@ -84,7 +92,7 @@
       {#if watched.length}
         <div class="shelf">
           {#each watched as e (e.kind + e.id)}
-            <Label mid={e.id} mkind={e.kind} title={e.title} image={e.cover} caption={e.label} fraction={e.fraction} onopen={() => openMedia(e.id, e.kind)} onplay={() => playCard(e.id, e.kind, e.title, e.cover)} />
+            <Label mid={e.id} mkind={e.kind} title={e.title} image={e.cover} caption={e.label} fraction={e.fraction} onopen={() => openMedia(e.id, e.kind)} onplay={() => playCard(e.id, e.kind, e.title, e.cover)} onremove={() => dismissContinue(e.kind, e.id)} />
           {/each}
         </div>
       {:else if current.length === 0}
@@ -93,7 +101,7 @@
       {:else}
         <div class="shelf">
           {#each current as e (e.media.kind + e.media.id)}
-            <Label mid={e.media.id} mkind={e.media.kind} title={e.media.title} image={e.media.cover_url} status={e.status} progress={e.progress} total={e.total} onopen={() => openMedia(e.media.id, e.media.kind)} onplay={() => playCard(e.media.id, e.media.kind, e.media.title, e.media.cover_url)} />
+            <Label mid={e.media.id} mkind={e.media.kind} title={e.media.title} image={e.media.cover_url} status={e.status} progress={e.progress} total={e.total} onopen={() => openMedia(e.media.id, e.media.kind)} onplay={() => playCard(e.media.id, e.media.kind, e.media.title, e.media.cover_url)} onremove={() => dismissContinue(e.media.kind, e.media.id)} />
           {/each}
         </div>
       {/if}
@@ -103,7 +111,7 @@
         <h2 class="sec legend">Continue reading</h2>
         <div class="shelf">
           {#each read as e (e.kind + e.id)}
-            <Label mid={e.id} mkind={e.kind} title={e.title} image={e.cover} caption={e.label} onopen={() => openMedia(e.id, e.kind)} onplay={() => playCard(e.id, e.kind, e.title, e.cover)} />
+            <Label mid={e.id} mkind={e.kind} title={e.title} image={e.cover} caption={e.label} onopen={() => openMedia(e.id, e.kind)} onplay={() => playCard(e.id, e.kind, e.title, e.cover)} onremove={() => dismissContinue(e.kind, e.id)} />
           {/each}
         </div>
       </section>
@@ -112,19 +120,19 @@
         <h2 class="sec legend">Continue reading</h2>
         <div class="shelf">
           {#each reading as e (e.media.kind + e.media.id)}
-            <Label mid={e.media.id} mkind={e.media.kind} title={e.media.title} image={e.media.cover_url} status={e.status} progress={e.progress} total={e.total} onopen={() => openMedia(e.media.id, e.media.kind)} onplay={() => playCard(e.media.id, e.media.kind, e.media.title, e.media.cover_url)} />
+            <Label mid={e.media.id} mkind={e.media.kind} title={e.media.title} image={e.media.cover_url} status={e.status} progress={e.progress} total={e.total} onopen={() => openMedia(e.media.id, e.media.kind)} onplay={() => playCard(e.media.id, e.media.kind, e.media.title, e.media.cover_url)} onremove={() => dismissContinue(e.media.kind, e.media.id)} />
           {/each}
         </div>
       </section>
     {/if}
   {/if}
 
-  <Reco />
+  {#if behavior.reco}<Reco />{/if}
 
   <section>
     <h2 class="sec legend">Trending anime</h2>
     {#if tErr}
-      <p class="err">Couldn’t reach AniList. {tErr}</p>
+      <p class="err">Couldn’t reach AniList. {tErr} <button class="btn ghost" onclick={loadTrend}><Icon name="refresh" size={15} /> Try again</button></p>
     {:else if tLoading}
       <div class="shelf">{#each Array(8) as _}<div class="skeleton" style="aspect-ratio: 2/3.5"></div>{/each}</div>
     {:else}
@@ -153,6 +161,7 @@
   .acts { display: flex; align-items: center; gap: var(--s3); margin-top: var(--s2); }
   .go { all: unset; cursor: pointer; width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center; background: var(--accent); color: var(--on-accent); transition: transform 0.15s; }
   .go:hover { transform: scale(1.06); }
+  .go:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
   .start { padding: var(--s5); max-width: 720px; }
   .start h2 { font-size: 1.1rem; margin-bottom: var(--s3); }
   ol { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s3); }

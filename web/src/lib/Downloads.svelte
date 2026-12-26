@@ -5,6 +5,7 @@
   import { openReader } from './readerstate.svelte'
   import { openPlayer } from './playerstate.svelte'
   import { toast } from './toast.svelte'
+  import { askConfirm } from './confirm.svelte'
   import { errText, chapterNumber } from './util'
   import { onMount } from 'svelte'
 
@@ -40,6 +41,7 @@
     } catch (e) { toast(errText(e), 'error') }
   }
   async function remove(d: api.Download) {
+    if (!(await askConfirm(`Delete ${d.chapter}? You'd have to download it again to watch or read it offline.`))) return
     await api.downloadRemove(d.id).catch((e) => toast(errText(e), 'error'))
     refreshDownloads()
   }

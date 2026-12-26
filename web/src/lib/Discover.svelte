@@ -6,6 +6,8 @@
   import { watch, watching, toggleWatch, setMode, refreshWatch } from './watch.svelte'
   import { toast } from './toast.svelte'
   import { ago, countdown, currentSeason, dayKey, dayLabel, errText, timeOfDay } from './util'
+  import { isHidden } from './hidden.svelte'
+  import { near } from './near'
 
   const SEASONS = ['WINTER', 'SPRING', 'SUMMER', 'FALL'] as const
   const GENRES = ['Action', 'Adventure', 'Comedy', 'Drama', 'Ecchi', 'Fantasy', 'Horror', 'Mahou Shoujo', 'Mecha', 'Music', 'Mystery', 'Psychological', 'Romance', 'Sci-Fi', 'Slice of Life', 'Sports', 'Supernatural', 'Thriller']
@@ -23,6 +25,8 @@
   })
 
   let cards = $state<api.Card[]>([])
+  // the season grid draws 60 at a time and asks for more as you scroll
+  let limit = $state(60)
   let page = $state(1)
   let hasNext = $state(false)
   let loading = $state(false)
@@ -46,7 +50,7 @@
   async function load(reset: boolean) {
     if (st.tab === 'watching') return
     const my = ++gen
-    if (reset) { cards = []; page = 1; hasNext = false }
+    if (reset) { cards = []; page = 1; hasNext = false; limit = 60 }
     loading = true
     error = ''
     const p = reset ? 1 : page + 1
@@ -89,7 +93,12 @@
   const years = $derived(Array.from({ length: new Date().getFullYear() + 2 - 1989 }, (_, i) => new Date().getFullYear() + 1 - i))
   const isNow = $derived(st.season === cur.season && st.year === cur.year)
 
-  const shown = $derived(st.mine ? cards.filter((c) => watching(c.media.id, c.media.kind)) : cards)
+  const shown = $derived((st.mine ? cards.filter((c) => watching(c.media.id, c.media.kind)) : cards).filter((c) => !isHidden(c.media.kind, c.media.id)))
+  function more() {
+    if (loading || st.tab !== 'season') return
+    if (shown.length > limit) limit += 60
+    else if (hasNext) load(false)
+  }
   const feed = $derived.by(() => {
     const groups: { key: number; label: string; items: api.Card[] }[] = []
     for (const c of shown) {
@@ -129,12 +138,12 @@
 <div class="page">
   <div class="page-head">
     <h1>Discover</h1>
-    <div class="seg" role="tablist">
-      <button role="tab" aria-selected={st.tab === 'season'} class:on={st.tab === 'season'} onclick={() => (st.tab = 'season')}>Season</button>
-      <button role="tab" aria-selected={st.tab === 'new'} class:on={st.tab === 'new'} onclick={() => (st.tab = 'new')}>New episodes</button>
-      <button role="tab" aria-selected={st.tab === 'schedule'} class:on={st.tab === 'schedule'} onclick={() => (st.tab = 'schedule')}>Schedule</button>
-      <button role="tab" aria-selected={st.tab === 'watching'} class:on={st.tab === 'watching'} onclick={() => (st.tab = 'watching')}>
-        Watching for {#if watch.rows.length}<small>{watch.rows.length}</small>{/if}{#if unseenCount}<b class="dot" aria-label="{unseenCount} new"></b>{/if}
+    <div class="seg" role="group" aria-label="View">
+      <button aria-pressed={st.tab === 'season'} class:on={st.tab === 'season'} onclick={() => (st.tab = 'season')}>Season</button>
+      <button aria-pressed={st.tab === 'new'} class:on={st.tab === 'new'} onclick={() => (st.tab = 'new')}>New episodes</button>
+      <button aria-pressed={st.tab === 'schedule'} class:on={st.tab === 'schedule'} onclick={() => (st.tab = 'schedule')}>Schedule</button>
+      <button aria-pressed={st.tab === 'watching'} class:on={st.tab === 'watching'} onclick={() => (st.tab = 'watching')}>
+        Watching for {#if watch.rows.length}<small>{watch.rows.length}</small>{/if}{#if unseenCount}<b class="dot" aria-hidden="true"></b><span class="sr">, {unseenCount} new</span>{/if}
       </button>
     </div>
   </div>
@@ -144,18 +153,18 @@
       <div class="seasons" role="group" aria-label="Season">
         <button class="btn icon ghost" onclick={() => step(-1)} aria-label="Previous season"><Icon name="back" size={16} /></button>
         {#each SEASONS as s}
-          <button class="chip" class:on={st.season === s} onclick={() => (st.season = s)}>{cap(s)}</button>
+          <button class="chip" class:on={st.season === s} aria-pressed={st.season === s} onclick={() => (st.season = s)}>{cap(s)}</button>
         {/each}
         <button class="btn icon ghost" onclick={() => step(1)} aria-label="Next season"><Icon name="forward" size={16} /></button>
         <select class="field year" bind:value={st.year} aria-label="Year">{#each years as y}<option value={y}>{y}</option>{/each}</select>
       </div>
       <div class="quick">
-        <button class="chip" class:on={isNow} onclick={() => jump(0)}>This season</button>
+        <button class="chip" class:on={isNow} aria-pressed={isNow} onclick={() => jump(0)}>This season</button>
         <button class="chip" onclick={() => jump(1)}>Next season</button>
       </div>
     </div>
     <div class="bar filters">
-      <input class="field q" placeholder="Search within {cap(st.season)} {st.year}" bind:value={st.q} />
+      <input class="field q" placeholder="Search within {cap(st.season)} {st.year}" aria-label="Search within {cap(st.season)} {st.year}" bind:value={st.q} />
       <select class="field" bind:value={st.format} aria-label="Format">{#each FORMATS as [v, l]}<option value={v}>{l}</option>{/each}</select>
       <select class="field" bind:value={st.genre} aria-label="Genre"><option value="">Any genre</option>{#each GENRES as g}<option value={g}>{g}</option>{/each}</select>
       <select class="field" bind:value={st.status} aria-label="Status">{#each STATUSES as [v, l]}<option value={v}>{l}</option>{/each}</select>
@@ -169,7 +178,7 @@
   {:else if st.tab === 'schedule'}
     <div class="bar">
       <div class="seasons" role="group" aria-label="Day">
-        {#each days as d, i}<button class="chip" class:on={st.day === i} onclick={() => (st.day = i)}>{d.label}</button>{/each}
+        {#each days as d, i}<button class="chip" class:on={st.day === i} aria-pressed={st.day === i} onclick={() => (st.day = i)}>{d.label}</button>{/each}
       </div>
       <label class="check"><input type="checkbox" bind:checked={st.mine} /> Only titles I’m watching for</label>
     </div>
@@ -211,8 +220,8 @@
                 <span class="t"><strong>{r.title}</strong><small class="dim">{stateLine(r)}</small></span>
               </button>
               <div class="seg small" role="group" aria-label="Notify me">
-                <button class:on={r.mode === 'finished'} onclick={() => setMode(r, 'finished')} title="One note when every episode is out">When fully out</button>
-                <button class:on={r.mode === 'episodes'} onclick={() => setMode(r, 'episodes')} title="A note for each new episode">Every episode</button>
+                <button class:on={r.mode === 'finished'} aria-pressed={r.mode === 'finished'} onclick={() => setMode(r, 'finished')} title="One note when every episode is out">When fully out</button>
+                <button class:on={r.mode === 'episodes'} aria-pressed={r.mode === 'episodes'} onclick={() => setMode(r, 'episodes')} title="A note for each new episode">Every episode</button>
               </div>
               <button class="btn icon ghost" onclick={() => api.watchRemove(r.media_id, r.kind).then(refreshWatch)} aria-label="Remove {r.title}" title="Remove"><Icon name="close" size={16} /></button>
             </li>
@@ -236,10 +245,13 @@
     </div>
   {:else if st.tab === 'season'}
     <div class="grid" class:busy={loading}>
-      {#each shown as c (c.media.id)}
+      {#each shown.slice(0, limit) as c (c.media.id)}
         <ShowTile card={c} watching={!!watching(c.media.id, c.media.kind)} ontoggle={() => tog(c)} onopen={() => open(c)} />
       {/each}
     </div>
+    {#if shown.length > limit || hasNext}
+      {#key `${limit}-${shown.length}`}<div class="sentinel" use:near={more}></div>{/key}
+    {/if}
   {:else}
     {#each feed as g (g.key)}
       <section class="day">
@@ -284,6 +296,7 @@
   .dot { display: inline-block; width: 7px; height: 7px; border-radius: 99px; background: var(--accent); margin-left: 6px; vertical-align: middle; }
   small { font-size: 0.76rem; }
   .busy { opacity: 0.6; transition: opacity 0.15s; }
+  .sentinel { height: 1px; }
   .more { display: flex; justify-content: center; padding: var(--s5); }
   .wrap { display: grid; gap: var(--s4); }
   .row-head { display: flex; gap: var(--s4); align-items: center; flex-wrap: wrap; justify-content: space-between; }

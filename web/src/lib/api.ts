@@ -223,7 +223,10 @@ export const downloadList = () => invoke<Download[]>('download_list')
 export const downloadCancel = (id: number) => invoke<void>('download_cancel', { id })
 export const downloadRemove = (id: number) => invoke<void>('download_remove', { id })
 export const downloadSubs = (id: number) => invoke<{ label: string; path: string }[]>('download_subs', { id })
-export const transcodeOpen = (url: string, headers: [string, string][]) => invoke<string | null>('transcode_open', { url, headers })
+export const transcodeOpen = (url: string, headers: [string, string][]) =>
+  invoke<{ playlist: string; subs: { label: string; path: string }[] } | null>('transcode_open', { url, headers })
+export const transcodeSubs = (url: string, headers: [string, string][]) =>
+  invoke<{ label: string; path: string }[]>('transcode_subs', { url, headers })
 export const transcodeStop = () => invoke<void>('transcode_stop')
 export const saveScreenshot = (name: string, png: string) => invoke<string>('save_screenshot', { name, png })
 export const downloadFiles = (id: number) => invoke<string[]>('download_files', { id })

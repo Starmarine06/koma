@@ -239,6 +239,7 @@ async fn connect(path: &str) -> Option<tokio::net::UnixStream> {
 }
 
 async fn watch(app: AppHandle, mut child: Child, pipe: String, req: PlayRequest) {
+    let my_pid = child.id();
     let mut position = 0.0f64;
     let mut duration = 0.0f64;
     let mut skipped: Vec<usize> = vec![];
@@ -306,8 +307,12 @@ async fn watch(app: AppHandle, mut child: Child, pipe: String, req: PlayRequest)
             let _ = db.set(&resume_key(&req.key), &position.to_string());
         }
     }
+    // only forget the window this task was watching; a newer mpv may already have taken its place
     if let Some(p) = app.try_state::<Player>() {
-        p.child.lock().unwrap().take();
+        let mut slot = p.child.lock().unwrap();
+        if *slot == my_pid {
+            *slot = None;
+        }
     }
     let _ = app.emit(
         "player",

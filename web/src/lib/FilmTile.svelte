@@ -34,7 +34,7 @@
   .m { width: 1.35rem; height: 1.35rem; display: grid; place-items: center; border-radius: 99px; background: oklch(0.12 0.01 var(--hue) / 0.78); color: #fff; }
   .m.like { color: oklch(0.72 0.17 20); }
   .m.seen { background: var(--accent); color: var(--on-accent); }
-  .kind { position: absolute; right: 6px; bottom: 6px; padding: 1px 6px; font-size: 0.64rem; border-radius: 99px; background: oklch(0.12 0.01 var(--hue) / 0.78); color: #fff; }
+  .kind { position: absolute; right: 6px; bottom: 6px; padding: 1px 6px; font-size: 0.72rem; border-radius: 99px; background: oklch(0.12 0.01 var(--hue) / 0.78); color: #fff; }
   .name { font-size: 0.9rem; font-weight: 700; line-height: 1.3; margin-top: var(--s1); display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .sub { font-size: 0.74rem; display: flex; gap: var(--s2); align-items: center; min-height: 1.1em; }
 </style>

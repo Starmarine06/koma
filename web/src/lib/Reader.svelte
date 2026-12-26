@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte'
   import * as api from './api'
   import Icon from './Icon.svelte'
   import { reader, readerPrefs, saveReaderPrefs } from './readerstate.svelte'
@@ -94,6 +95,7 @@
   const prevChapter = () => { if (index < ctx.chapters.length - 1) index += 1 }
 
   function onKey(e: KeyboardEvent) {
+    wake() // keyboard use brings the top bar back, so its buttons are never invisible while focused
     const id = actionFor('reader', e)
     if (!id) return
     const strip = readerPrefs.mode === 'webtoon'
@@ -140,11 +142,28 @@
     else if (x > 0.67) step(readerPrefs.rtl ? -1 : 1)
   }
   $effect(() => { wake(); return () => clearTimeout(barTimer) })
+
+  // focus moves into the reader and goes back to whatever opened it; Tab stays inside while it is open
+  let dialog: HTMLDivElement | undefined = $state()
+  onMount(() => {
+    const opener = document.activeElement as HTMLElement | null
+    dialog?.focus()
+    return () => opener?.focus?.()
+  })
+  function trapTab(e: KeyboardEvent) {
+    if (e.key !== 'Tab' || !dialog) return
+    const f = [...dialog.querySelectorAll<HTMLElement>('button:not(:disabled)')]
+    if (!f.length) return
+    const first = f[0], last = f[f.length - 1]
+    const at = document.activeElement
+    if (e.shiftKey && (at === first || at === dialog)) { e.preventDefault(); last.focus() }
+    else if (!e.shiftKey && at === last) { e.preventDefault(); first.focus() }
+  }
 </script>
 
 <svelte:window onkeydown={onKey} />
 
-<div class="reader" onmousemove={wake} role="dialog" aria-label="Reader" aria-modal="true" tabindex="-1">
+<div class="reader" bind:this={dialog} onmousemove={wake} onfocusin={wake} onkeydown={trapTab} role="dialog" aria-label="Reader" aria-modal="true" tabindex="-1">
   <div class="top" class:hide={!bar}>
     <button class="btn ghost icon" onclick={onclose} aria-label="Close reader" title="Close (Esc)"><Icon name="close" /></button>
     <div class="titles selectable">
@@ -153,8 +172,8 @@
     </div>
     <span class="legend count">{pages.length ? `${page + 1} / ${pages.length}` : ''}</span>
     <div class="seg">
-      <button class:on={readerPrefs.mode === 'paged'} onclick={() => { readerPrefs.mode = 'paged'; saveReaderPrefs() }}>Paged</button>
-      <button class:on={readerPrefs.mode === 'webtoon'} onclick={() => { readerPrefs.mode = 'webtoon'; saveReaderPrefs() }}>Webtoon</button>
+      <button class:on={readerPrefs.mode === 'paged'} aria-pressed={readerPrefs.mode === 'paged'} onclick={() => { readerPrefs.mode = 'paged'; saveReaderPrefs() }}>Paged</button>
+      <button class:on={readerPrefs.mode === 'webtoon'} aria-pressed={readerPrefs.mode === 'webtoon'} onclick={() => { readerPrefs.mode = 'webtoon'; saveReaderPrefs() }}>Webtoon</button>
     </div>
     {#if readerPrefs.mode === 'paged'}
       <button class="btn" onclick={() => { readerPrefs.fit = readerPrefs.fit === 'height' ? 'width' : 'height'; saveReaderPrefs() }} title="Fit">
@@ -203,6 +222,7 @@
     transition: opacity 0.2s, transform 0.2s;
   }
   .top.hide { opacity: 0; transform: translateY(-8px); pointer-events: none; }
+  .top.hide:focus-within { opacity: 1; transform: none; pointer-events: auto; }
   .titles { display: grid; margin-right: auto; min-width: 0; }
   .titles strong, .titles span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .count { color: var(--dim); font-size: 0.85rem; }

@@ -295,7 +295,15 @@ async fn get_video(
         }
         return Err("this stream needs ffmpeg to download. Install it (scoop install ffmpeg) and try again".into());
     }
-    let http = reqwest::Client::new();
+    // a connection that goes quiet fails here, so the next stream is tried instead of hanging forever
+    // Koma's own torrent server is exempt: it goes quiet for as long as peers take to answer
+    let mut builder = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20));
+    if !own {
+        builder = builder.read_timeout(std::time::Duration::from_secs(45));
+    }
+    let http = builder
+        .build()
+        .map_err(|e| e.to_string())?;
     let mut req = http.get(&v.url);
     for (k, val) in &v.headers {
         req = req.header(k, val);
@@ -441,6 +449,8 @@ pub async fn download_start(
                 emit(&app2);
             }
             Err(e) => {
+                // a half-written file is no use to anyone; the row stays so the reason can be read
+                let _ = std::fs::remove_file(base.join(&rel));
                 let _ = db.update_download(id, &format!("failed: {e}"), 0, 0);
                 emit(&app2);
             }

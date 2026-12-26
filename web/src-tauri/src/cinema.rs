@@ -558,7 +558,7 @@ pub fn film_export(db: Db<'_>) -> Result<String, String> {
 
 /// Writes the diary CSV into the downloads folder and returns where it went.
 #[tauri::command]
-pub fn film_export_save(app: tauri::AppHandle, db: Db<'_>) -> Result<String, String> {
+pub async fn film_export_save(app: tauri::AppHandle, db: Db<'_>) -> Result<String, String> {
     let text = film_export(db.clone())?;
     let dir = crate::downloads::root(&app, &db);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -582,14 +582,15 @@ struct Progress {
 }
 
 /// Matches a Letterboxd title and year to an IMDb id.
-async fn find_imdb(name: &str, year: Option<&str>, kind: &str) -> Option<FilmMeta> {
+/// The catalog's match for a title. `Ok(None)` means the catalog answered and has no match; a network or server
+/// error is `Err`, so an outage is never recorded as "not found".
+async fn find_imdb(name: &str, year: Option<&str>, kind: &str) -> Result<Option<FilmMeta>, String> {
     let body = fetch(&format!(
         "catalog/{kind}/top/search={}.json",
         path_part(name)
     ))
-    .await
-    .ok()?;
-    let metas = body.get("metas")?.as_array()?;
+    .await?;
+    let Some(metas) = body.get("metas").and_then(Value::as_array) else { return Ok(None) };
     let norm = |s: &str| {
         s.to_lowercase()
             .chars()
@@ -598,7 +599,7 @@ async fn find_imdb(name: &str, year: Option<&str>, kind: &str) -> Option<FilmMet
     };
     let want = norm(name);
     let cands: Vec<FilmMeta> = metas.iter().filter_map(|m| meta_from(m, kind)).collect();
-    cands
+    Ok(cands
         .iter()
         .find(|m| norm(&m.title) == want && year.is_none_or(|y| m.year.as_deref() == Some(y)))
         .or_else(|| {
@@ -607,7 +608,7 @@ async fn find_imdb(name: &str, year: Option<&str>, kind: &str) -> Option<FilmMet
                 .find(|m| year.is_some() && m.year.as_deref() == year)
         })
         .or_else(|| cands.iter().find(|m| norm(&m.title) == want))
-        .cloned()
+        .cloned())
 }
 
 /// Reads a Letterboxd export (diary, ratings, watched, watchlist, likes) or Koma's own CSV.
@@ -664,10 +665,10 @@ pub async fn film_import(
             })
         } else if name.is_empty() {
             None
-        } else if let Some(m) = find_imdb(&name, year.as_deref(), "movie").await {
+        } else if let Some(m) = find_imdb(&name, year.as_deref(), "movie").await? {
             Some(m)
         } else {
-            find_imdb(&name, year.as_deref(), "series").await
+            find_imdb(&name, year.as_deref(), "series").await?
         };
         let Some(meta) = meta else {
             report
@@ -849,9 +850,9 @@ pub async fn film_lb_sync(db: Db<'_>, username: String) -> Result<ImportReport, 
     let e = |x: koma_store::StoreError| x.to_string();
     // oldest first, so the newest rating wins
     for en in entries.iter().rev() {
-        let found = match find_imdb(&en.title, en.year.as_deref(), "movie").await {
+        let found = match find_imdb(&en.title, en.year.as_deref(), "movie").await? {
             Some(m) => Some(m),
-            None => find_imdb(&en.title, en.year.as_deref(), "series").await,
+            None => find_imdb(&en.title, en.year.as_deref(), "series").await?,
         };
         let Some(meta) = found else {
             report.not_found.push(format!(

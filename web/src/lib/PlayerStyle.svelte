@@ -49,6 +49,11 @@
     </section>
 
     <section>
+      <h3>Loudness</h3>
+      <div class="seg">{#each [[1, '100%'], [1.5, '150%'], [2, '200%']] as [v, l]}<button class:on={playerPrefs.boost === v} onclick={() => set('boost', v as 1)}>{l}</button>{/each}</div>
+    </section>
+
+    <section>
       <h3>Picture</h3>
       <label class="row"><span>Brightness</span><input type="range" min="50" max="150" step="5" value={playerPrefs.brightness} oninput={(e) => set('brightness', +e.currentTarget.value)} /><b class="legend">{playerPrefs.brightness}%</b></label>
       <label class="row"><span>Contrast</span><input type="range" min="50" max="150" step="5" value={playerPrefs.contrast} oninput={(e) => set('contrast', +e.currentTarget.value)} /><b class="legend">{playerPrefs.contrast}%</b></label>

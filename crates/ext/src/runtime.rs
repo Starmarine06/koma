@@ -65,7 +65,8 @@ fn install<'js>(ctx: &Ctx<'js>, spec: &RunSpec) -> rquickjs::Result<()> {
     g.set(
         "__doc_new",
         Function::new(ctx.clone(), move |html: String| -> i32 {
-            a.borrow_mut().new_doc(&html) as i32
+            // -1 tells the prelude the parse was refused
+            a.borrow_mut().new_doc(&html).map(|d| d as i32).unwrap_or(-1)
         })?,
     )?;
 
@@ -189,6 +190,14 @@ mod tests {
             "async function f(){ const d = new Document('<ul><li class=x>a</li><li>b</li></ul>'); return d.select('li').map(e=>e.text).join(',') + d.selectFirst('li.x').className + new SharedPreferences().getString('k','dflt'); }",
         );
         assert_eq!(run(&s, "(async()=>await f())()").unwrap(), "a,bxdflt");
+    }
+
+    #[test]
+    fn document_count_is_capped_inside_a_run() {
+        let s = spec(
+            "async function f(){ let n=0; for(let i=0;i<400;i++){ try { new Document('<p>x</p>'); n++; } catch(e) {} } return String(n); }",
+        );
+        assert_eq!(run(&s, "(async()=>await f())()").unwrap(), "256");
     }
 
     #[test]

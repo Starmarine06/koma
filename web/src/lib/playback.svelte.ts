@@ -5,7 +5,8 @@ import { toast } from './toast.svelte'
 import { session, setProgress, entryFor } from './session.svelte'
 import { data, downloadFor } from './data.svelte'
 import { openReader } from './readerstate.svelte'
-import { openPlayer, playerPrefs } from './playerstate.svelte'
+import { openPlayer, playerPrefs, getShowPrefs } from './playerstate.svelte'
+import { showKey } from './playerlogic'
 import { langWords } from './subs'
 import { nextIndex } from './next'
 import { openMedia } from './nav.svelte'
@@ -110,7 +111,8 @@ export async function playExternal(c: Ctx, video?: api.Video) {
       toast('Connecting to peers…', 'info', 4000)
       v = { ...v, url: await api.torrentOpen(v.url) }
     }
-    const known = [...(v.skips ?? []), ...(c.media || c.malId ? await api.skipTimes(c.media?.id ?? 0, c.malId, prep.number, 0).catch(() => []) : [])]
+    const len = getShowPrefs(showKey(c.media?.id, c.title)).len ?? 0
+    const known = [...(v.skips ?? []), ...(c.media || c.malId ? await api.skipTimes(c.media?.id ?? 0, c.malId, prep.number, len).catch(() => []) : [])]
     const skips = known.filter((x) => x.kind === 'op' || x.kind === 'mixed-op').slice(0, 1).map((x) => [x.start, x.end] as [number, number])
     playback.last = c
     await api.play({
@@ -162,6 +164,8 @@ export async function onPlayerEvent(e: PlayerEvt) {
   const c = playback.last
   if (!c || !c.media || e.media_id !== c.media.id) return
   await markWatched(c, e.number)
+  // a late "closed" from an earlier mpv window must not start the episode after the one now showing
+  if (e.number !== num(c)) return
   if (c.index > 0 && (await pref('autoplay_next', '0')) === '1') {
     toast('Playing the next episode…', 'info', 2500)
     setTimeout(() => playEpisode({ ...c, index: c.index - 1 }), 1500)

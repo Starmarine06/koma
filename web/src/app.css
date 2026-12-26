@@ -53,7 +53,7 @@
   --text: oklch(0.22 0.02 var(--hue));
   --dim: oklch(0.4 0.02 var(--hue));
   --faint: oklch(0.5 0.02 var(--hue));
-  --accent: oklch(0.52 calc(var(--chroma) + 0.04) var(--hue));
+  --accent: oklch(0.46 calc(var(--chroma) + 0.04) var(--hue)); /* dark enough for text on every light surface (4.5:1 or better) */
   --accent-soft: color-mix(in oklch, var(--accent) 16%, var(--panel));
   --on-accent: oklch(0.985 0.01 var(--hue));
   --danger: oklch(0.52 0.19 25);
@@ -96,7 +96,7 @@ img { -webkit-user-drag: none; user-select: none; }
 input, textarea { user-select: text; -webkit-user-select: text; cursor: text; font: inherit; color: inherit; }
 .selectable, .selectable * { user-select: text; -webkit-user-select: text; cursor: text; }
 ::selection { background: color-mix(in oklch, var(--accent) 45%, transparent); color: var(--text); }
-::placeholder { color: var(--faint); }
+::placeholder { color: var(--dim); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 :focus:not(:focus-visible) { outline: none; }
 
@@ -109,10 +109,12 @@ input, textarea { user-select: text; -webkit-user-select: text; cursor: text; fo
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  .skeleton { animation: none; } /* a looping shimmer would keep repainting even at 0.01 ms */
 }
 [data-motion='off'] *, [data-motion='off'] *::before, [data-motion='off'] *::after { animation: none !important; transition: none !important; }
+[data-motion='off'] .skeleton { animation: none; }
 
-.legend { font-family: var(--font-legend); text-transform: uppercase; letter-spacing: 0.06em; font-size: 0.72rem; }
+.legend { font-family: var(--font-legend); text-transform: uppercase; letter-spacing: 0.06em; font-size: 0.76rem; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* ---- shared controls: one vocabulary across every screen ---- */

@@ -56,6 +56,7 @@
     chart: 'M5 19.5V11M10 19.5V5M15 19.5v-6.5M20 19.5V8.5',
     upload: 'M12 16V5M7.5 9 12 4.5 16.5 9M5 19.5h14',
     fwd10: 'M20 12a8 8 0 1 0-2.4 5.7M20 17.5V12h-5.5',
+    more: 'M6 12h.01M12 12h.01M18 12h.01',
   }
   let { name, size = 18, stroke = 1.75 }: { name: string; size?: number; stroke?: number } = $props()
 </script>

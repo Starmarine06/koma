@@ -35,6 +35,10 @@ const JRE_API: &str = if cfg!(windows) {
 };
 const JAVA_BIN: &str = if cfg!(windows) { "java.exe" } else { "java" };
 const MAX_APK: u64 = 120 * 1024 * 1024;
+/// Largest file each download may be. A download past its limit is deleted and fails.
+const MAX_JAR: u64 = 100 * 1024 * 1024;
+const MAX_JRE: u64 = 400 * 1024 * 1024;
+const MAX_PYTHON: u64 = 80 * 1024 * 1024;
 #[cfg(windows)]
 const NO_WINDOW: u32 = 0x0800_0000;
 
@@ -204,19 +208,36 @@ impl Engine {
     }
 
     /// Starts the host if it isn't running and returns its port.
-    pub async fn ensure_running(&self) -> Result<u16, String> {
+    /// The port of the running engine, if it is running. Holds the lock only for this check.
+    async fn running_port(&self) -> Result<Option<u16>, String> {
         let mut st = self.state.lock().await;
+        if let Some(c) = st.child.as_mut() {
+            if c.try_wait().map_err(|e| e.to_string())?.is_none() {
+                return Ok(Some(st.port));
+            }
+            st.child = None;
+        }
+        Ok(None)
+    }
+
+    pub async fn ensure_running(&self) -> Result<u16, String> {
+        if let Some(port) = self.running_port().await? {
+            return Ok(port);
+        }
+        if !self.jar().is_file() {
+            return Err("The extension engine isn't set up yet. Open Settings, Sources.".into());
+        }
+        // Probing Java and reaping old processes can take seconds, so the lock is not held for them.
+        let (java, _) = self.java().await.ok_or("Java 21 or newer is needed for Android extensions. Set up the engine in Settings, Sources.")?;
+        self.reap_stale().await;
+        let mut st = self.state.lock().await;
+        // another call may have started the engine while this one was probing
         if let Some(c) = st.child.as_mut() {
             if c.try_wait().map_err(|e| e.to_string())?.is_none() {
                 return Ok(st.port);
             }
             st.child = None;
         }
-        if !self.jar().is_file() {
-            return Err("The extension engine isn't set up yet. Open Settings, Sources.".into());
-        }
-        let (java, _) = self.java().await.ok_or("Java 21 or newer is needed for Android extensions. Set up the engine in Settings, Sources.")?;
-        self.reap_stale().await;
         let port = free_port()?;
         let host_port = free_port()?;
         std::fs::create_dir_all(self.data()).map_err(|e| e.to_string())?;
@@ -396,11 +417,12 @@ impl Engine {
         url: &str,
         dest: &Path,
         sha256: Option<&str>,
+        limit: u64,
     ) -> Result<(), String> {
         use futures_util::StreamExt;
         use sha2::{Digest, Sha256};
         net::check_url(url, Default::default())?;
-        let r = reqwest::Client::new()
+        let r = net::async_client(Default::default())
             .get(url)
             .send()
             .await
@@ -419,9 +441,14 @@ impl Engine {
         let mut s = r.bytes_stream();
         while let Some(chunk) = s.next().await {
             let b = chunk.map_err(|e| e.to_string())?;
+            done += b.len() as u64;
+            if done > limit {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("{step}: the download is bigger than expected, so it was discarded"));
+            }
             hash.update(&b);
             f.write_all(&b).await.map_err(|e| e.to_string())?;
-            done += b.len() as u64;
             if last.elapsed() > Duration::from_millis(300) {
                 last = std::time::Instant::now();
                 app.emit("engine", serde_json::to_value(Progress { step, done, total }).unwrap_or_default());
@@ -505,11 +532,15 @@ impl Engine {
                 JAR_URL,
                 &self.jar(),
                 Some(JAR_SHA256),
+                MAX_JAR,
             )
             .await?;
         }
         if st.java.is_none() {
-            let list: Value = reqwest::get(JRE_API)
+            let list: Value = net::async_client(Default::default())
+                .get(JRE_API)
+                .timeout(Duration::from_secs(30))
+                .send()
                 .await
                 .and_then(|r| r.error_for_status())
                 .map_err(|e| e.to_string())?
@@ -526,7 +557,7 @@ impl Engine {
                 .ok_or("couldn't find a Java download")?;
             let sum = pkg.get("checksum").and_then(Value::as_str);
             let zip = tmp.join(if cfg!(windows) { "jre.zip" } else { "jre.tar.gz" });
-            self.download(app, "Java", link, &zip, sum).await?;
+            self.download(app, "Java", link, &zip, sum, MAX_JRE).await?;
             let _ = std::fs::remove_dir_all(self.jre());
             if cfg!(windows) {
                 Self::unzip(&zip, &self.jre(), true)?;
@@ -538,7 +569,7 @@ impl Engine {
         #[cfg(windows)]
         if st.python.is_none() {
             let zip = tmp.join("python.zip");
-            self.download(app, "Python", PY_URL, &zip, None).await?;
+            self.download(app, "Python", PY_URL, &zip, None, MAX_PYTHON).await?;
             let _ = std::fs::remove_dir_all(self.pyroot());
             Self::unzip(&zip, &self.pyroot(), false)?;
             let _ = std::fs::remove_file(&zip);
@@ -668,7 +699,7 @@ impl Engine {
             return Err("bad package name".into());
         }
         let apk = self.dir.join("apks").join(format!("{pkg}.apk"));
-        self.download(app, "Extension", apk_url, &apk, None).await?;
+        self.download(app, "Extension", apk_url, &apk, None, MAX_APK).await?;
         if std::fs::metadata(&apk).map(|m| m.len()).unwrap_or(0) > MAX_APK {
             let _ = std::fs::remove_file(&apk);
             return Err("that extension file is too large".into());
@@ -798,7 +829,7 @@ impl Engine {
             return Err("bad package name".into());
         }
         let apk = self.apk_file(pkg);
-        self.download(app, "Extension", apk_url, &apk, None).await?;
+        self.download(app, "Extension", apk_url, &apk, None, MAX_APK).await?;
         if std::fs::metadata(&apk).map(|m| m.len()).unwrap_or(0) > MAX_APK {
             let _ = std::fs::remove_file(&apk);
             return Err("that extension file is too large".into());

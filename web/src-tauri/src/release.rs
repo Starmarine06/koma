@@ -316,7 +316,8 @@ pub async fn nudge_check(app: &AppHandle) -> usize {
     let db = app.state::<Store>();
     let al = app.state::<AniList>();
     let dir = crate::data_dir(app);
-    let Some((_, _, inputs)) = crate::read_cache(&dir.join("reco_cache.json")) else { return 0 };
+    let cache = dir.join("reco_cache.json");
+    let Some((_, _, inputs)) = tauri::async_runtime::spawn_blocking(move || crate::read_cache(&cache)).await.ok().flatten() else { return 0 };
     let sig = crate::signals_load(app);
     let in_list: std::collections::HashMap<u64, &koma_tracker::reco::Seen> = inputs.seen.iter().map(|s| (s.item.id, s)).collect();
     // who could be worth a reminder: airing shows that are planned, opened from a suggestion, or being followed
@@ -324,11 +325,19 @@ pub async fn nudge_check(app: &AppHandle) -> usize {
     ids.extend(sig.opened.iter().copied().filter(|i| !in_list.contains_key(i)));
     ids.sort_unstable();
     ids.dedup();
-    ids.truncate(50);
     if ids.is_empty() {
         return 0;
     }
-    let Ok(cards) = al.statuses(&ids).await else { return 0 };
+    // AniList takes at most 50 ids a request. Every id is checked, in batches, so none is dropped.
+    let mut cards = Vec::new();
+    for chunk in ids.chunks(50) {
+        if let Ok(c) = al.statuses(chunk).await {
+            cards.extend(c);
+        }
+    }
+    if cards.is_empty() {
+        return 0;
+    }
     let week = now() / (7 * 86_400);
     let mut sent = 0;
     for c in cards.iter().filter(|c| c.status.as_deref() == Some("RELEASING")) {

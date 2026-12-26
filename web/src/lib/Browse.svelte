@@ -7,6 +7,8 @@
   import { errText } from './util'
   import { playCard } from './playback.svelte'
   import { entryFor } from './session.svelte'
+  import { isHidden } from './hidden.svelte'
+  import { near } from './near'
 
   // kept at module level so coming back from a detail page keeps your place
   const st = $state({ kind: 'anime' as api.Kind, src: 'anilist', q: '', mode: 'popular' as 'popular' | 'latest', genre: '', year: '', format: '', status: '', sort: '', hideListed: false })
@@ -21,13 +23,16 @@
   const filtered = $derived(!!(st.genre || st.year || st.format || st.status || st.sort || st.hideListed))
   const clearFilters = () => { st.genre = st.year = st.format = st.status = st.sort = ''; st.hideListed = false }
 
-  let items = $state<{ title: string; image: string | null; url: string; id?: number }[]>([])
+  let items = $state<{ title: string; image: string | null; url: string; id?: number; score?: number | null }[]>([])
   let page = $state(1)
   let hasNext = $state(false)
   let loading = $state(false)
   let error = $state('')
+  let limit = $state(60)
   let box: HTMLInputElement | undefined = $state()
   let gen = 0
+  // titles the user hid never show here; the window draws 60 at a time and asks for more as you scroll
+  const visible = $derived(items.filter((i) => !i.id || !isHidden(st.kind, i.id)))
 
   const mine = $derived(data.sources.filter((s) => s.kind === st.kind))
   $effect(() => { if (st.src !== 'anilist' && !mine.some((s) => s.id === st.src)) st.src = 'anilist' })
@@ -36,7 +41,7 @@
   let fixedFor = $state('')
   async function run(reset: boolean) {
     const my = ++gen
-    if (reset) { items = []; page = 1; hasNext = false }
+    if (reset) { items = []; page = 1; hasNext = false; limit = 60 }
     loading = true
     error = ''
     const q = st.q.trim()
@@ -47,11 +52,11 @@
           const p = reset ? 1 : page + 1
           const r = await api.browseFind({ kind: st.kind, search: q || undefined, genre: st.genre || undefined, year: st.year ? Number(st.year) : undefined, format: st.format || undefined, status: st.status || undefined, sort: st.sort || undefined, page: p })
           if (my !== gen) return
-          let cards = r.cards.map((c) => c.media)
-          if (st.hideListed) cards = cards.filter((m) => !entryFor(m.id, m.kind))
+          let found = r.cards
+          if (st.hideListed) found = found.filter((c) => !entryFor(c.media.id, c.media.kind))
           // titles already on your list come first, in the order AniList ranked them
-          else if (q && !st.sort) cards = [...cards.filter((m) => entryFor(m.id, m.kind)), ...cards.filter((m) => !entryFor(m.id, m.kind))]
-          const add = cards.map((m) => ({ title: m.title, image: m.cover_url, url: '', id: m.id }))
+          else if (q && !st.sort) found = [...found.filter((c) => entryFor(c.media.id, c.media.kind)), ...found.filter((c) => !entryFor(c.media.id, c.media.kind))]
+          const add = found.map((c) => ({ title: c.media.title, image: c.media.cover_url, url: '', id: c.media.id, score: c.score }))
           items = reset ? add : [...items, ...add]
           page = p
           hasNext = r.has_next
@@ -89,6 +94,13 @@
     }
   }
 
+  // the window grows first; once it has shown everything loaded, the next page is fetched
+  function more() {
+    if (loading) return
+    if (visible.length > limit) limit += 60
+    else if (hasNext) run(false)
+  }
+
   $effect(() => {
     st.kind; st.src; st.mode; st.genre; st.year; st.format; st.status; st.sort; st.hideListed
     const q = st.q
@@ -107,8 +119,8 @@
   <div class="page-head">
     <h1>Browse</h1>
     <div class="seg">
-      <button class:on={st.kind === 'anime'} onclick={() => (st.kind = 'anime')}>Anime</button>
-      <button class:on={st.kind === 'manga'} onclick={() => (st.kind = 'manga')}>Manga</button>
+      <button class:on={st.kind === 'anime'} aria-pressed={st.kind === 'anime'} onclick={() => (st.kind = 'anime')}>Anime</button>
+      <button class:on={st.kind === 'manga'} aria-pressed={st.kind === 'manga'} onclick={() => (st.kind = 'manga')}>Manga</button>
     </div>
   </div>
 
@@ -117,11 +129,11 @@
       <option value="anilist">AniList (titles and tracking)</option>
       {#each mine as s}<option value={s.id}>{s.name} ({s.lang})</option>{/each}
     </select>
-    <input class="field q" bind:this={box} placeholder="Search {st.kind} on {srcName}" bind:value={st.q} />
+    <input class="field q" bind:this={box} placeholder="Search {st.kind} on {srcName}" aria-label="Search {st.kind} on {srcName}" bind:value={st.q} />
     {#if st.src !== 'anilist' && !st.q.trim()}
       <div class="seg">
-        <button class:on={st.mode === 'popular'} onclick={() => (st.mode = 'popular')}>Popular</button>
-        <button class:on={st.mode === 'latest'} onclick={() => (st.mode = 'latest')}>Latest</button>
+        <button class:on={st.mode === 'popular'} aria-pressed={st.mode === 'popular'} onclick={() => (st.mode = 'popular')}>Popular</button>
+        <button class:on={st.mode === 'latest'} aria-pressed={st.mode === 'latest'} onclick={() => (st.mode = 'latest')}>Latest</button>
       </div>
     {/if}
   </div>
@@ -132,7 +144,7 @@
       <select class="field" bind:value={st.year} aria-label="Year"><option value="">Any year</option>{#each YEARS as y}<option value={y}>{y}</option>{/each}</select>
       <select class="field" bind:value={st.format} aria-label="Format"><option value="">Any format</option>{#each FORMATS as [v, l]}<option value={v}>{l}</option>{/each}</select>
       <select class="field" bind:value={st.status} aria-label="Status"><option value="">Any status</option>{#each STATUSES as [v, l]}<option value={v}>{l}</option>{/each}</select>
-      <select class="field" bind:value={st.sort} aria-label="Sort by"><option value="">{st.q.trim() ? 'Best match' : 'Most popular'}</option>{#each SORTS as [v, l]}<option value={v}>{l}</option>{/each}</select>
+      <select class="field" bind:value={st.sort} aria-label="Sort by"><option value="">{st.q.trim() ? 'Your list first, then best match' : 'Most popular'}</option>{#each SORTS as [v, l]}<option value={v}>{l}</option>{/each}</select>
       <label class="chk"><input type="checkbox" bind:checked={st.hideListed} /> Hide my list</label>
       {#if filtered}<button class="btn ghost" onclick={clearFilters}>Clear filters</button>{/if}
     </div>
@@ -151,16 +163,19 @@
     </div>
   {:else if loading && items.length === 0}
     <div class="grid">{#each Array(12) as _}<div class="skeleton" style="aspect-ratio: 2/3.3"></div>{/each}</div>
-  {:else if !loading && items.length === 0}
+  {:else if !loading && visible.length === 0}
     <div class="empty"><h2>Nothing found</h2><p>{filtered ? 'Nothing fits those filters. Loosen one of them.' : 'Try a shorter title or another source.'}</p></div>
   {/if}
 
   {#if fixedFor && !loading}<p class="hint dim">Nothing matched exactly, so these are results for “{fixedFor}”.</p>{/if}
   <div class="grid" class:busy={loading && items.length > 0}>
-    {#each items as i, n (n + i.title + i.url + (i.id ?? ''))}
-      <Label mid={st.src === 'anilist' ? i.id : undefined} mkind={st.kind} title={i.title} image={i.image} caption={st.src === 'anilist' ? (st.kind === 'anime' ? 'Anime' : 'Manga') : srcName} onopen={() => open(i)} onplay={i.id ? () => playCard(i.id!, st.kind, i.title, i.image) : undefined} />
+    {#each visible.slice(0, limit) as i, n (n + i.title + i.url + (i.id ?? ''))}
+      <Label mid={st.src === 'anilist' ? i.id : undefined} mkind={st.kind} title={i.title} image={i.image} caption={st.src === 'anilist' ? (st.kind === 'anime' ? 'Anime' : 'Manga') : srcName} score={i.score} onopen={() => open(i)} onplay={i.id ? () => playCard(i.id!, st.kind, i.title, i.image) : undefined} />
     {/each}
   </div>
+  {#if visible.length > limit || hasNext}
+    {#key `${limit}-${items.length}`}<div class="sentinel" use:near={more}></div>{/key}
+  {/if}
   {#if hasNext}
     <div class="more"><button class="btn" onclick={() => run(false)} disabled={loading}>{loading ? 'Loading…' : 'Load more'}</button></div>
   {/if}
@@ -175,5 +190,6 @@
   .chk { display: inline-flex; align-items: center; gap: var(--s2); font-size: 0.88rem; cursor: pointer; }
   .hint { display: flex; align-items: center; gap: var(--s2); margin-bottom: var(--s4); font-size: 0.88rem; }
   .busy { opacity: 0.6; transition: opacity 0.15s; }
+  .sentinel { height: 1px; }
   .more { display: flex; justify-content: center; padding: var(--s5); }
 </style>

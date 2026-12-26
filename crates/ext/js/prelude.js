@@ -79,7 +79,13 @@
     get getSrc() { return __attr(this._d, this._n, 'src') || __attr(this._d, this._n, 'data-src'); }
   }
   g.Element = KElement;
-  g.Document = class extends KElement { constructor(h) { super(__doc_new(String(h)), 0); } };
+  g.Document = class extends KElement {
+    constructor(h) {
+      const d = __doc_new(String(h));
+      if (d < 0) throw new Error('too many pages parsed in one run');
+      super(d, 0);
+    }
+  };
 
   // ---- HTTP ----
   const call = (m, u, h, b) => {

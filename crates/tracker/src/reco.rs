@@ -343,9 +343,24 @@ fn franchise_key(i: &Item) -> String {
 /// A readable name for a show without its season suffix.
 fn franchise_key_title(i: &Item) -> String {
     let t = &i.title;
-    let lower = t.to_lowercase();
-    let cut = [" season", " 2nd", " 3rd", " part ", " the final"].iter().filter_map(|s| lower.find(s)).min().unwrap_or(t.len());
+    let cut = [" season", " 2nd", " 3rd", " part ", " the final"].iter().filter_map(|s| find_ci(t, s)).min().unwrap_or(t.len());
     t[..cut].trim().trim_end_matches(':').to_owned()
+}
+
+/// Byte offset of an ASCII pattern in `text`, matched case-insensitively. Offsets come from `text` itself, so
+/// they always fall on a character boundary (lowercasing a copy can change byte lengths).
+fn find_ci(text: &str, pat: &str) -> Option<usize> {
+    text.char_indices().map(|(i, _)| i).find(|&i| {
+        let head: String = text[i..].chars().flat_map(char::to_lowercase).take(pat.len()).collect();
+        head == pat
+    })
+}
+
+/// One entry per show, the first one listed. AniList lists a show again under every custom list it is on,
+/// not always next to its first entry, so duplicates have to be removed by id.
+pub fn dedupe_seen(seen: Vec<Seen>) -> Vec<Seen> {
+    let mut ids = HashSet::new();
+    seen.into_iter().filter(|s| ids.insert(s.item.id)).collect()
 }
 
 fn explain(it: &Item, pr: &Profile, seen: &[Seen], p: &Params) -> (Vec<String>, Vec<String>) {
@@ -727,12 +742,10 @@ pub struct Inputs {
 }
 
 impl super::AniList {
-    async fn items_page(&self, filter: &str, page: u32) -> Vec<Item> {
+    async fn items_page(&self, filter: &str, page: u32) -> Result<Vec<Item>, super::TrackerError> {
         let q = format!("query{{Page(page:{page},perPage:50){{media(type:ANIME,isAdult:false,format_not_in:[MUSIC,SPECIAL,OVA,ONA,TV_SHORT],{filter}){{{F}}}}}}}");
-        match self.post(&q, serde_json::json!({})).await {
-            Ok(b) => b.pointer("/data/Page/media").and_then(Value::as_array).map(|a| a.iter().filter_map(item_from_json).collect()).unwrap_or_default(),
-            Err(_) => vec![],
-        }
+        let b = self.post(&q, serde_json::json!({})).await?;
+        Ok(b.pointer("/data/Page/media").and_then(Value::as_array).map(|a| a.iter().filter_map(item_from_json).collect()).unwrap_or_default())
     }
 
     /// Metadata for specific shows, in the shape the recommender scores.
@@ -773,13 +786,26 @@ impl super::AniList {
                 });
             }
         }
-        seen.dedup_by_key(|s| s.item.id);
+        let seen = dedupe_seen(seen);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let p = Params::default();
 
         // the baseline everyone is compared with: the most watched shows
         let pops = futures_util::future::join_all((1..=4).map(|pg| self.items_page("sort:POPULARITY_DESC,popularity_greater:15000", pg))).await;
-        let universe: Vec<Item> = pops.into_iter().flatten().collect();
+        let mut universe: Vec<Item> = vec![];
+        let mut pop_err = None;
+        for r in pops {
+            match r {
+                Ok(v) => universe.extend(v),
+                Err(e) => pop_err = Some(e),
+            }
+        }
+        // no baseline at all means AniList didn't answer: fail, so an empty pool is never cached as the result
+        if universe.is_empty()
+            && let Some(e) = pop_err
+        {
+            return Err(e);
+        }
 
         // first pass of taste, to know which genres and which shows to look around
         let prof = build_profile(&seen, &universe, now, &p);
@@ -796,10 +822,10 @@ impl super::AniList {
         let trending = futures_util::future::join_all((1..=2).map(|pg| self.items_page("sort:TRENDING_DESC", pg))).await;
 
         let mut candidates: HashMap<u64, Item> = HashMap::new();
-        for it in universe.iter().cloned().chain(genre_items.into_iter().flatten()).chain(niche_items.into_iter().flatten()) {
+        for it in universe.iter().cloned().chain(genre_items.into_iter().filter_map(Result::ok).flatten()).chain(niche_items.into_iter().filter_map(Result::ok).flatten()) {
             candidates.insert(it.id, it);
         }
-        for (rank, it) in trending.into_iter().flatten().enumerate() {
+        for (rank, it) in trending.into_iter().filter_map(Result::ok).flatten().enumerate() {
             let t = 1.0 - rank as f32 / 100.0;
             candidates.entry(it.id).or_insert(it).trend = t.max(0.05);
         }
@@ -1000,5 +1026,29 @@ mod feed_tests {
         assert!(pos(&tired).is_none_or(|t| t > pos(&base).unwrap()), "fatigue should push it down");
         sig.opened.push(victim);
         assert_eq!(pos(&all(&sig)), pos(&base), "opening it clears the fatigue");
+    }
+}
+
+#[cfg(test)]
+mod fix_tests {
+    use super::*;
+
+    fn seen(id: u64, title: &str) -> Seen {
+        Seen { item: Item { id, title: title.into(), ..Default::default() }, status: "CURRENT".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_show_on_a_custom_list_counts_once_even_when_listed_apart() {
+        let out = dedupe_seen(vec![seen(1, "A"), seen(2, "B"), seen(1, "A")]);
+        assert_eq!(out.iter().map(|s| s.item.id).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn season_labels_never_panic_on_titles_whose_lowercase_changes_length() {
+        // U+0130 lowercases to two characters, so a lowercased copy has different byte offsets
+        let item = Item { id: 1, title: "\u{130}nu Season 2".into(), ..Default::default() };
+        assert_eq!(franchise_key_title(&item), "\u{130}nu");
+        let item = Item { id: 2, title: "Kaguya-sama: Love Is War SEASON 2".into(), ..Default::default() };
+        assert_eq!(franchise_key_title(&item), "Kaguya-sama: Love Is War");
     }
 }

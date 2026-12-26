@@ -3,6 +3,7 @@
   import Label from './Label.svelte'
   import { session, signIn } from './session.svelte'
   import { openMedia } from './nav.svelte'
+  import { near } from './near'
   import type { Kind } from './api'
 
   let kind = $state<Kind>('anime')
@@ -19,11 +20,6 @@
   // 600+ titles in one go means 600 images in memory; draw 60 at a time and more as you scroll
   let limit = $state(60)
   $effect(() => { kind; status; q; sort; limit = 60 })
-  function near(node: HTMLElement, more: () => void) {
-    const io = new IntersectionObserver((e) => { if (e[0].isIntersecting) more() }, { rootMargin: '900px' })
-    io.observe(node)
-    return { destroy: () => io.disconnect() }
-  }
   const shown = $derived.by(() => {
     const t = q.trim().toLowerCase()
     const list = ofKind.filter((e) => e.status === status && (!t || e.media.title.toLowerCase().includes(t)))
@@ -47,9 +43,9 @@
     {/if}
   </div>
   {#if session.user}
-    <div class="kinds" role="tablist">
-      <button role="tab" aria-selected={kind === 'anime'} class:on={kind === 'anime'} onclick={() => (kind = 'anime')}>Anime <small>{session.lists.filter((e) => e.media.kind === 'anime').length}</small></button>
-      <button role="tab" aria-selected={kind === 'manga'} class:on={kind === 'manga'} onclick={() => (kind = 'manga')}>Manga <small>{session.lists.filter((e) => e.media.kind === 'manga').length}</small></button>
+    <div class="kinds" role="group" aria-label="Kind">
+      <button aria-pressed={kind === 'anime'} class:on={kind === 'anime'} onclick={() => (kind = 'anime')}>Anime <small>{session.lists.filter((e) => e.media.kind === 'anime').length}</small></button>
+      <button aria-pressed={kind === 'manga'} class:on={kind === 'manga'} onclick={() => (kind = 'manga')}>Manga <small>{session.lists.filter((e) => e.media.kind === 'manga').length}</small></button>
     </div>
   {/if}
 
@@ -62,7 +58,7 @@
   {:else}
     <div class="chips">
       {#each statuses as [v, label]}
-        <button class="chip" class:on={status === v} onclick={() => (status = v)}>{label} <small>{count(v)}</small></button>
+        <button class="chip" class:on={status === v} aria-pressed={status === v} onclick={() => (status = v)}>{label} <small>{count(v)}</small></button>
       {/each}
     </div>
     {#if shown.length === 0}

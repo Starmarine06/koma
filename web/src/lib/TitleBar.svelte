@@ -24,7 +24,7 @@
     <img class="logo" src="/favicon.svg" alt="" width="20" height="20" data-tauri-drag-region draggable="false" />
     <span class="mark legend" data-tauri-drag-region>Koma</span>
   </div>
-  <button class="find" onclick={search} aria-label="Search" data-tick={nav.focusSearch}>
+  <button class="find" onclick={search} data-tick={nav.focusSearch}>
     <Icon name="browse" size={15} />
     <span>Search titles and sources</span>
     {#if hint('search')}<kbd>{hint('search')}</kbd>{/if}

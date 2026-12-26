@@ -42,24 +42,29 @@ pub struct ListedEntry {
     pub installed: bool,
 }
 
+/// Downloads at most `max` bytes. Every redirect hop and connected address is checked, and the body stops
+/// being read as soon as it passes the limit.
 async fn fetch_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
     net::check_url(url, NetPolicy::app())?;
-    let r = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-        .build()
-        .map_err(|e| e.to_string())?
+    let mut r = net::async_client(NetPolicy::app())
         .get(url)
+        .timeout(std::time::Duration::from_secs(120))
         .send()
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
         .map_err(|e| e.to_string())?;
-    let bytes = r.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > max {
+    if r.content_length().is_some_and(|n| n > max as u64) {
         return Err("file is too large to be an extension or index".into());
     }
-    Ok(bytes.to_vec())
+    let mut out = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() + chunk.len() > max {
+            return Err("file is too large to be an extension or index".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 async fn fetch_text(url: &str) -> Result<String, String> {
@@ -69,11 +74,13 @@ async fn fetch_text(url: &str) -> Result<String, String> {
 
 fn listing(url: &str, raw: &[u8], db: &Store) -> Result<Listing, String> {
     let parsed = index::parse_index_bytes(raw, url)?;
-    let have: Vec<String> = db
+    // an entry counts as installed only when this repo installed one with that name; a same-named extension
+    // from another repo is a different source
+    let have: Vec<(Option<String>, String)> = db
         .installed()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .map(|r| r.name)
+        .map(|r| (r.repo, r.name))
         .collect();
     Ok(Listing {
         url: url.to_owned(),
@@ -82,7 +89,7 @@ fn listing(url: &str, raw: &[u8], db: &Store) -> Result<Listing, String> {
             .entries
             .into_iter()
             .map(|e| ListedEntry {
-                installed: have.contains(&e.name),
+                installed: have.iter().any(|(repo, name)| repo.as_deref() == Some(url) && *name == e.name),
                 entry: e,
             })
             .collect(),
@@ -232,6 +239,7 @@ async fn install_apk(
             repo: repo.clone(),
         };
         let manifest = json!({ "pkg": entry.key, "sid": r.id }).to_string();
+        db.check_install_origin(&row)?;
         db.install_extension(&ExtensionRecord {
             row: &row,
             code: "",
@@ -263,6 +271,7 @@ pub async fn ext_install(
         let manifest = entry.manifest.clone().unwrap_or_default();
         let s = SoraSource::new(&manifest, &code, NetPolicy::app(), HashMap::new())?;
         let row = row_of(s.info(), "sora", repo.as_deref());
+        db.check_install_origin(&row)?;
         db.install_extension(&ExtensionRecord {
             row: &row,
             code: &code,
@@ -274,6 +283,7 @@ pub async fn ext_install(
         let list = MangayomiSource::load(&code, NetPolicy::app(), HashMap::new()).await?;
         for s in &list {
             let row = row_of(s.info(), "mangayomi", repo.as_deref());
+            db.check_install_origin(&row)?;
             db.install_extension(&ExtensionRecord {
                 row: &row,
                 code: &code,
@@ -601,11 +611,18 @@ pub fn link_clear(db: Db<'_>, media_id: u64, kind: String) -> Result<(), String>
 
 #[tauri::command]
 pub fn setting_get(db: Db<'_>, key: String) -> Result<Option<String>, String> {
+    // the sign-in token has its own protected storage and is never handed to the UI
+    if key == "token" {
+        return Ok(None);
+    }
     db.get(&key).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn setting_set(db: Db<'_>, key: String, value: String) -> Result<(), String> {
+    if key == "token" {
+        return Err("that setting is managed by sign-in".into());
+    }
     db.set(&key, &value).map_err(|e| e.to_string())
 }
 

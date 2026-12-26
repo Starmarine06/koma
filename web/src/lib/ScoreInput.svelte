@@ -3,6 +3,9 @@
   // Scores the way the AniList account does. value and onchange use AniList's 0 to 100 (0 means no score).
   let { format, value = 0, onchange }: { format: ScoreFormat; value?: number; onchange: (raw: number) => void } = $props()
   const pick = $derived(fromRaw(value, format))
+  // the slider moves freely while dragging; the score is saved once, when the thumb is let go
+  let draft = $state(0)
+  $effect(() => { draft = value })
   const steps = $derived(format === 'POINT_5' ? 5 : format === 'POINT_3' ? 3 : 10)
   const choose = (n: number) => onchange(n === pick ? 0 : toRaw(n, format))
   function commit(e: Event, max: number) {
@@ -16,7 +19,7 @@
 
 {#if format === 'POINT_100'}
   <div class="num">
-    <input type="range" min="0" max="100" step="1" value={value} aria-label="Score out of 100" oninput={(e) => onchange(Number(e.currentTarget.value))} />
+    <input type="range" min="0" max="100" step="1" value={draft} aria-label="Score out of 100" oninput={(e) => (draft = Number(e.currentTarget.value))} onchange={(e) => onchange(Number(e.currentTarget.value))} />
     <input class="field" type="number" min="0" max="100" step="1" value={value || ''} placeholder="0" aria-label="Score" onchange={(e) => commit(e, 100)} onkeydown={key} /><span class="dim">/ 100</span>
   </div>
 {:else if format === 'POINT_10_DECIMAL'}

@@ -1,11 +1,14 @@
 //! Plays files the built-in player can't decode on its own (HEVC video, AC3/DTS audio, odd mkv files)
-//! by converting them with ffmpeg into a rolling HLS stream the player reads from disk.
+//! by converting them with ffmpeg into a rolling HLS stream the player reads from disk. Text subtitle
+//! tracks are saved beside the stream so they still show. A finished conversion is kept and reused.
 use koma_store::Store;
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -13,8 +16,27 @@ use tokio::process::{Child, Command};
 #[derive(Default)]
 pub struct Transcodes {
     child: Mutex<Option<Child>>,
-    n: AtomicU64,
+    subs: Mutex<Option<Child>>,
 }
+
+/// What the player gets back for a converted file.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Converted {
+    /// Playlist path relative to the transcode folder (served by `ktrans`).
+    pub playlist: String,
+    /// Text subtitle tracks saved beside the playlist.
+    pub subs: Vec<SubOut>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SubOut {
+    pub label: String,
+    /// Relative to the transcode folder, like the playlist.
+    pub path: String,
+}
+
+/// Finished conversions kept on disk, the newest first. Older ones are deleted when a new file starts.
+const KEEP: usize = 3;
 
 pub fn dir(app: &AppHandle) -> PathBuf {
     crate::data_dir(app).join("transcode")
@@ -23,6 +45,18 @@ pub fn dir(app: &AppHandle) -> PathBuf {
 /// Clears leftovers from an earlier session.
 pub fn clean(app: &AppHandle) {
     let _ = std::fs::remove_dir_all(dir(app));
+}
+
+/// Folder name for one source. The same address always maps to the same folder, so it can be reused.
+pub fn cache_name(url: &str) -> String {
+    let mut h = DefaultHasher::new();
+    url.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// ffmpeg writes this line when the playlist is finished. Until then the conversion is still running or was cut short.
+pub fn is_complete(playlist: &str) -> bool {
+    playlist.contains("#EXT-X-ENDLIST")
 }
 
 fn base_cmd(ff: &PathBuf, headers: &[(String, String)]) -> Command {
@@ -39,30 +73,63 @@ fn base_cmd(ff: &PathBuf, headers: &[(String, String)]) -> Command {
     c
 }
 
-/// (video codec, audio codec) of the first video and audio streams, read from ffmpeg's own report.
-async fn probe(ff: &PathBuf, url: &str, headers: &[(String, String)]) -> (String, String) {
+/// Language code of a stream line such as `  Stream #0:2(eng): Subtitle: ass`.
+fn stream_lang(line: &str) -> String {
+    let head = line.split(": ").next().unwrap_or("");
+    match (head.find('('), head.find(')')) {
+        (Some(a), Some(b)) if a < b => head[a + 1..b].to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Text subtitle codec -> (file extension, ffmpeg subtitle encoder, output format). Bitmap subtitles are skipped.
+fn sub_format(codec: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match codec {
+        "ass" | "ssa" => Some(("ass", "copy", "ass")),
+        "subrip" | "srt" => Some(("srt", "srt", "srt")),
+        "webvtt" | "mov_text" => Some(("vtt", "webvtt", "webvtt")),
+        _ => None,
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct Probe {
+    video: String,
+    audio: String,
+    /// (codec, language) of each subtitle stream, in ffmpeg's order.
+    subs: Vec<(String, String)>,
+}
+
+/// Codecs of the first video and audio streams and every subtitle stream, read from ffmpeg's own report.
+async fn probe(ff: &PathBuf, url: &str, headers: &[(String, String)]) -> Probe {
     let mut c = base_cmd(ff, headers);
     c.args(["-analyzeduration", "10M", "-probesize", "10M", "-i", url]);
     c.stdout(Stdio::null()).stderr(Stdio::piped());
     let Ok(mut child) = c.spawn() else { return Default::default() };
     let Some(err) = child.stderr.take() else { return Default::default() };
     let read = async {
-        let (mut v, mut a) = (String::new(), String::new());
+        let mut p = Probe::default();
         let mut lines = BufReader::new(err).lines();
         while let Ok(Some(l)) = lines.next_line().await {
             if let Some(i) = l.find("Video: ")
-                && v.is_empty()
+                && p.video.is_empty()
                 && !l.contains("attached pic")
             {
-                v = l[i + 7..].split([' ', ',', '(']).next().unwrap_or("").to_lowercase();
+                p.video = l[i + 7..].split([' ', ',', '(']).next().unwrap_or("").to_lowercase();
             }
             if let Some(i) = l.find("Audio: ")
-                && a.is_empty()
+                && p.audio.is_empty()
             {
-                a = l[i + 7..].split([' ', ',', '(']).next().unwrap_or("").to_lowercase();
+                p.audio = l[i + 7..].split([' ', ',', '(']).next().unwrap_or("").to_lowercase();
+            }
+            if let Some(i) = l.find("Subtitle: ")
+                && l.contains("Stream #")
+            {
+                let codec = l[i + 10..].split([' ', ',', '(']).next().unwrap_or("").to_lowercase();
+                p.subs.push((codec, stream_lang(&l)));
             }
         }
-        (v, a)
+        p
     };
     let out = tokio::time::timeout(Duration::from_secs(40), read).await.unwrap_or_default();
     let _ = child.kill().await;
@@ -76,8 +143,70 @@ async fn has_x264(ff: &PathBuf) -> bool {
     c.output().await.map(|o| String::from_utf8_lossy(&o.stdout).contains("libx264")).unwrap_or(true)
 }
 
-/// Returns None when the player can read the file directly; otherwise starts converting it and returns
-/// the playlist path (relative to the transcode folder, served by `ktrans`).
+/// Saves every text subtitle track as its own file in one pass over the input. Bitmap tracks are left out.
+/// Stops early when the player moves on.
+async fn extract_subs(ff: &PathBuf, tc: &Transcodes, url: &str, headers: &[(String, String)], out: &Path, folder: &str, subs: &[(String, String)]) -> Vec<SubOut> {
+    let mut c = base_cmd(ff, headers);
+    c.args(["-y", "-loglevel", "error", "-i", url]);
+    let mut wanted = Vec::new();
+    for (k, (codec, lang)) in subs.iter().enumerate().take(12) {
+        let Some((ext, enc, fmt)) = sub_format(codec) else { continue };
+        c.arg("-map").arg(format!("0:s:{k}")).args(["-c:s", enc, "-f", fmt]).arg(out.join(format!("sub-{k}.{ext}")));
+        let label = if lang.is_empty() { format!("Subtitles {}", k + 1) } else { lang.clone() };
+        wanted.push((label, format!("sub-{k}.{ext}")));
+    }
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    let Ok(child) = c.spawn() else { return Vec::new() };
+    *tc.subs.lock().unwrap() = Some(child);
+    for _ in 0..2400 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let status = match tc.subs.lock().unwrap().as_mut() {
+            Some(ch) => ch.try_wait(),
+            None => return Vec::new(),
+        };
+        match status {
+            Ok(Some(st)) if st.success() => {
+                return wanted
+                    .into_iter()
+                    .filter(|(_, f)| out.join(f).exists())
+                    .map(|(label, f)| SubOut { label, path: format!("{folder}/{f}") })
+                    .collect();
+            }
+            Ok(None) => {}
+            _ => return Vec::new(),
+        }
+    }
+    Vec::new()
+}
+
+/// The finished conversion already in `out`, if there is one.
+fn read_done(out: &Path) -> Option<Converted> {
+    let list = std::fs::read_to_string(out.join("index.m3u8")).ok()?;
+    if !is_complete(&list) {
+        return None;
+    }
+    serde_json::from_str(&std::fs::read_to_string(out.join("subs.json")).ok()?).ok()
+}
+
+/// Deletes all but the newest `KEEP` conversion folders, never the one named `keep`.
+fn prune(root: &Path, keep: &str) {
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    let mut dirs: Vec<(SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir() && e.file_name().to_string_lossy() != keep)
+        .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH), e.path()))
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, p) in dirs.into_iter().skip(KEEP - 1) {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+/// Returns None when the player can read the file directly; otherwise converts it (or reuses an earlier
+/// finished conversion) and returns the playlist and subtitle paths, relative to the transcode folder.
 #[tauri::command]
 pub async fn transcode_open(
     app: AppHandle,
@@ -85,24 +214,30 @@ pub async fn transcode_open(
     tc: State<'_, std::sync::Arc<Transcodes>>,
     url: String,
     headers: Vec<(String, String)>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Converted>, String> {
     let Some(ff) = crate::downloads::find_ffmpeg(&db) else { return Ok(None) };
-    let (v, a) = probe(&ff, &url, &headers).await;
-    if v.is_empty() {
+    let p = probe(&ff, &url, &headers).await;
+    if p.video.is_empty() {
         return Ok(None);
     }
-    let video_ok = v == "h264" || v == "vp9" || v == "vp8" || v == "av1";
-    let audio_ok = a.is_empty() || ["aac", "mp3", "opus", "vorbis", "flac"].contains(&a.as_str());
+    let video_ok = p.video == "h264" || p.video == "vp9" || p.video == "vp8" || p.video == "av1";
+    let audio_ok = p.audio.is_empty() || ["aac", "mp3", "opus", "vorbis", "flac"].contains(&p.audio.as_str());
     if video_ok && audio_ok {
         return Ok(None);
     }
     stop_inner(&tc);
-    let n = tc.n.fetch_add(1, Ordering::Relaxed) + 1;
-    let out = dir(&app).join(n.to_string());
+    let name = cache_name(&url);
+    let root = dir(&app);
+    let out = root.join(&name);
+    if let Some(done) = read_done(&out) {
+        return Ok(Some(done));
+    }
+    let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    prune(&root, &name);
     let mut c = base_cmd(&ff, &headers);
     c.args(["-loglevel", "error", "-i", &url, "-map", "0:v:0", "-map", "0:a:0?", "-sn"]);
-    if v == "h264" {
+    if p.video == "h264" {
         c.args(["-c:v", "copy"]);
     } else if has_x264(&ff).await {
         c.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-vf", "scale=-2:min(1080\\,ih)"]);
@@ -118,11 +253,13 @@ pub async fn transcode_open(
     *tc.child.lock().unwrap() = Some(child);
     // wait for a few segments so playback can start without stalling right away
     let list = out.join("index.m3u8");
+    let mut ready = false;
     for _ in 0..240 {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let segs = std::fs::read_to_string(&list).map(|t| t.matches("#EXTINF").count()).unwrap_or(0);
         if segs >= 3 {
-            return Ok(Some(format!("{n}/index.m3u8")));
+            ready = true;
+            break;
         }
         if let Some(ch) = tc.child.lock().unwrap().as_mut()
             && let Ok(Some(st)) = ch.try_wait()
@@ -130,17 +267,86 @@ pub async fn transcode_open(
             return Err(format!("ffmpeg stopped while converting this video ({st})"));
         }
     }
-    stop_inner(&tc);
-    Err("converting this video took too long to start".into())
+    if !ready {
+        stop_inner(&tc);
+        return Err("converting this video took too long to start".into());
+    }
+    // subtitles are fetched separately (`transcode_subs`) so they never hold up the start of playback
+    let done = Converted { playlist: format!("{name}/index.m3u8"), subs: Vec::new() };
+    // written now so a later open can reuse it; the playlist only counts as finished once ffmpeg ends it
+    if let Ok(json) = serde_json::to_vec(&done) {
+        let _ = std::fs::write(out.join("subs.json"), json);
+    }
+    Ok(Some(done))
+}
+
+/// The text subtitles of a file that `transcode_open` converted, saved beside its playlist.
+#[tauri::command]
+pub async fn transcode_subs(
+    app: AppHandle,
+    db: State<'_, Store>,
+    tc: State<'_, std::sync::Arc<Transcodes>>,
+    url: String,
+    headers: Vec<(String, String)>,
+) -> Result<Vec<SubOut>, String> {
+    let Some(ff) = crate::downloads::find_ffmpeg(&db) else { return Ok(Vec::new()) };
+    let name = cache_name(&url);
+    let out = dir(&app).join(&name);
+    let saved: Option<Converted> = std::fs::read_to_string(out.join("subs.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let Some(mut done) = saved else { return Ok(Vec::new()) };
+    if done.subs.is_empty() {
+        let p = probe(&ff, &url, &headers).await;
+        done.subs = extract_subs(&ff, &tc, &url, &headers, &out, &name, &p.subs).await;
+        if let Ok(json) = serde_json::to_vec(&done) {
+            let _ = std::fs::write(out.join("subs.json"), json);
+        }
+    }
+    Ok(done.subs)
 }
 
 fn stop_inner(tc: &Transcodes) {
-    if let Some(mut c) = tc.child.lock().unwrap().take() {
-        let _ = c.start_kill();
+    for slot in [&tc.child, &tc.subs] {
+        if let Some(mut c) = slot.lock().unwrap().take() {
+            let _ = c.start_kill();
+        }
     }
 }
 
 #[tauri::command]
 pub fn transcode_stop(tc: State<'_, std::sync::Arc<Transcodes>>) {
     stop_inner(&tc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_address_same_folder() {
+        assert_eq!(cache_name("https://a/x.mkv"), cache_name("https://a/x.mkv"));
+        assert_ne!(cache_name("https://a/x.mkv"), cache_name("https://a/y.mkv"));
+        assert_eq!(cache_name("https://a/x.mkv").len(), 16);
+    }
+
+    #[test]
+    fn only_a_finished_playlist_is_reused() {
+        assert!(is_complete("#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n"));
+        assert!(!is_complete("#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n"));
+    }
+
+    #[test]
+    fn reads_subtitle_streams_from_ffmpeg_report() {
+        let line = "  Stream #0:3(eng): Subtitle: ass (default)";
+        assert_eq!(stream_lang(line), "eng");
+        assert_eq!(stream_lang("  Stream #0:4: Subtitle: subrip"), "");
+        let codec = line.split("Subtitle: ").nth(1).unwrap().split([' ', ',', '(']).next().unwrap();
+        assert_eq!(sub_format(codec), Some(("ass", "copy", "ass")));
+    }
+
+    #[test]
+    fn bitmap_subtitles_are_not_extracted() {
+        assert_eq!(sub_format("hdmv_pgs_subtitle"), None);
+        assert_eq!(sub_format("dvd_subtitle"), None);
+        assert_eq!(sub_format("mov_text"), Some(("vtt", "webvtt", "webvtt")));
+    }
 }

@@ -24,6 +24,8 @@
   import Player from './lib/Player.svelte'
   import Toasts from './lib/Toasts.svelte'
   import Welcome from './lib/Welcome.svelte'
+  import ConfirmDialog from './lib/ConfirmDialog.svelte'
+  import { confirmState } from './lib/confirm.svelte'
   import { nav, pages, go, back, ahead, search, current, canBack, canAhead, type PageId } from './lib/nav.svelte'
   import { prefs, save, restoreFromDb } from './lib/theme.svelte'
   import { restore, session } from './lib/session.svelte'
@@ -59,7 +61,7 @@
   function onKey(e: KeyboardEvent) {
     const t = e.target as HTMLElement | null
     const typing = !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)
-    if (reader.open || (player.open && !player.pip)) return // the reader and the player own the keyboard
+    if (reader.open || (player.open && !player.pip) || confirmState.open) return // the reader, the player and a question on screen own the keyboard
     const id = actionFor('app', e)
     // plain keys (like "/" or Esc) must not fire while typing in a field
     const plain = !e.ctrlKey && !e.altKey && !e.metaKey
@@ -128,11 +130,12 @@
     <nav class="rail" aria-label="Main">
       {#each pages as p, i}
         <button class="item" class:active={route.page === p.id} onclick={() => go(p.id as PageId)}
-          title="{p.label} (Ctrl+{i + 1})" aria-current={route.page === p.id ? 'page' : undefined}>
+          title="{p.label} (Ctrl+{i + 1})" aria-current={route.page === p.id ? 'page' : undefined}
+          aria-label={p.label + (p.id === 'downloads' && downloading > 0 ? `, ${downloading} downloading` : p.id === 'discover' && fresh > 0 ? `, ${fresh} new updates` : '')}>
           <Icon name={p.icon} size={19} />
           <span class="text">{p.label}</span>
-          {#if p.id === 'downloads' && downloading > 0}<b class="badge">{downloading}</b>{/if}
-          {#if p.id === 'discover' && fresh > 0}<b class="badge" aria-label="{fresh} new updates">{fresh}</b>{/if}
+          {#if p.id === 'downloads' && downloading > 0}<b class="badge" aria-hidden="true">{downloading}</b>{/if}
+          {#if p.id === 'discover' && fresh > 0}<b class="badge" aria-hidden="true">{fresh}</b>{/if}
         </button>
       {/each}
       <div class="foot">
@@ -193,6 +196,7 @@
   <HoverTip />
   <Welcome />
   <Toasts />
+  <ConfirmDialog />
 </div>
 
 <style>

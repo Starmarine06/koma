@@ -40,5 +40,10 @@
         "bundleMediaFramework": true
       }
     }
+  },
+  "app": {
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost tauri: http://tauri.localhost; script-src 'self' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: kimg: klocal: http://kimg.localhost http://klocal.localhost http://127.0.0.1:*; media-src 'self' http://127.0.0.1:* blob: klocal: ktrans: kstream: http://klocal.localhost http://ktrans.localhost http://kstream.localhost; connect-src 'self' http://127.0.0.1:* ipc: http://ipc.localhost blob: kimg: klocal: ktrans: kstream: http://kimg.localhost http://klocal.localhost http://ktrans.localhost http://kstream.localhost; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'"
+    }
   }
 }

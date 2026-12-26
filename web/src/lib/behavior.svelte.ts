@@ -1,8 +1,19 @@
 import * as api from './api'
 
 /** Small behaviour switches that live outside the theme. */
-export const behavior = $state({ cardClick: (localStorage.getItem('koma.cardClick') === 'play' ? 'play' : 'open') as 'open' | 'play', swipeBack: localStorage.getItem('koma.swipeBack') !== '0' })
+export const behavior = $state({
+  cardClick: (localStorage.getItem('koma.cardClick') === 'play' ? 'play' : 'open') as 'open' | 'play',
+  swipeBack: localStorage.getItem('koma.swipeBack') !== '0',
+  /** the recommendation shelves on Home */
+  reco: localStorage.getItem('koma.reco') !== '0',
+})
 api.settingGet('swipe_back').then((v) => { if (v === '0' || v === '1') behavior.swipeBack = v === '1' }).catch(() => {})
+api.settingGet('home_reco').then((v) => { if (v === '0' || v === '1') behavior.reco = v === '1' }).catch(() => {})
+export function setReco(on: boolean) {
+  behavior.reco = on
+  localStorage.setItem('koma.reco', on ? '1' : '0')
+  api.settingSet('home_reco', on ? '1' : '0').catch(() => {})
+}
 export function setSwipeBack(on: boolean) {
   behavior.swipeBack = on
   localStorage.setItem('koma.swipeBack', on ? '1' : '0')

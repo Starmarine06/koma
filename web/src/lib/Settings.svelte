@@ -2,7 +2,9 @@
   import { SUB_LANGS } from './subs'
   import PlayerStyle from './PlayerStyle.svelte'
   import KeysSettings from './KeysSettings.svelte'
-  import { behavior, setCardClick, setSwipeBack, cards, saveCards, resetCards, FACTS, type Fact } from './behavior.svelte'
+  import { behavior, setCardClick, setSwipeBack, setReco, cards, saveCards, resetCards, FACTS, type Fact } from './behavior.svelte'
+  import { hidden, unhideTitle } from './hidden.svelte'
+  import { askConfirm } from './confirm.svelte'
   import { sanitize } from './theme.svelte'
   import * as api from './api'
   import Icon from './Icon.svelte'
@@ -16,9 +18,9 @@
   import SourceSettings from './SourceSettings.svelte'
   import { playerPrefs, savePlayerPrefs } from './playerstate.svelte'
 
-  type Tab = 'look' | 'player' | 'keys' | 'accounts' | 'sources' | 'playback' | 'storage' | 'about'
+  type Tab = 'look' | 'player' | 'keys' | 'accounts' | 'sources' | 'content' | 'playback' | 'storage' | 'about'
   const tabs: [Tab, string][] = [
-    ['look', 'Appearance'], ['player', 'Player'], ['keys', 'Shortcuts'], ['accounts', 'Accounts'], ['sources', 'Sources'], ['playback', 'Playback'], ['storage', 'Storage'], ['about', 'About'],
+    ['look', 'Appearance'], ['player', 'Player'], ['keys', 'Shortcuts'], ['accounts', 'Accounts'], ['sources', 'Sources'], ['content', 'Content'], ['playback', 'Playback'], ['storage', 'Storage'], ['about', 'About'],
   ]
   let tab = $state<Tab>('look')
 
@@ -78,11 +80,13 @@
     } catch (err) { toast(`Couldn’t install ${e.name}: ${errText(err)}`, 'error', 8000) } finally { installing = null }
   }
   async function removeRepo(u: string) {
+    if (!(await askConfirm('Remove this repo from your list?', 'Remove repo'))) return
     await api.repoRemove(u)
     repos = await api.repoList()
     if (listing?.url === u) listing = null
   }
   async function uninstall(s: api.Installed) {
+    if (!(await askConfirm(`Remove ${s.name}? You can install it again from its repo.`))) return
     await api.extRemove(s.id)
     await refreshSources()
     toast(`${s.name} removed`)
@@ -178,9 +182,9 @@
 
 <div class="page">
   <div class="page-head"><h1>Settings</h1></div>
-  <div class="tabs seg" role="tablist">
+  <div class="tabs seg" role="group" aria-label="Settings sections">
     {#each tabs as [id, label]}
-      <button role="tab" aria-selected={tab === id} class:on={tab === id} onclick={() => (tab = id)}>{label}</button>
+      <button aria-pressed={tab === id} class:on={tab === id} onclick={() => (tab = id)}>{label}</button>
     {/each}
   </div>
 
@@ -191,7 +195,7 @@
           <h3>Theme</h3>
           <div class="seg">
             {#each [['dark', 'Dark'], ['light', 'Light'], ['amoled', 'AMOLED'], ['system', 'System']] as [v, l]}
-              <button class:on={prefs.theme === v} onclick={() => set('theme', v as Prefs['theme'])}>{l}</button>
+              <button class:on={prefs.theme === v} aria-pressed={prefs.theme === v} onclick={() => set('theme', v as Prefs['theme'])}>{l}</button>
             {/each}
           </div>
         </section>
@@ -199,7 +203,7 @@
           <h3>Accent</h3>
           <div class="sw">
             {#each presets as p}
-              <button class="swatch" class:on={Math.abs(prefs.hue - p.hue) < 1} style="--h: {p.hue}" onclick={() => set('hue', p.hue)} aria-label={p.name} title={p.name}></button>
+              <button class="swatch" class:on={Math.abs(prefs.hue - p.hue) < 1} aria-pressed={Math.abs(prefs.hue - p.hue) < 1} style="--h: {p.hue}" onclick={() => set('hue', p.hue)} aria-label={p.name} title={p.name}></button>
             {/each}
           </div>
           <label class="row"><span>Hue</span><input type="range" min="0" max="360" value={prefs.hue} oninput={(e) => set('hue', +e.currentTarget.value)} /><b class="legend">{prefs.hue}</b></label>
@@ -211,14 +215,14 @@
           <div class="row"><span>Density</span>
             <div class="seg">
               {#each [['compact', 'Compact'], ['comfortable', 'Comfortable'], ['spacious', 'Spacious']] as [v, l]}
-                <button class:on={prefs.density === v} onclick={() => set('density', v as Prefs['density'])}>{l}</button>
+                <button class:on={prefs.density === v} aria-pressed={prefs.density === v} onclick={() => set('density', v as Prefs['density'])}>{l}</button>
               {/each}
             </div>
           </div>
           <div class="row"><span>Sidebar</span>
             <div class="seg">
-              <button class:on={prefs.sidebar === 'full'} onclick={() => set('sidebar', 'full')}>Full</button>
-              <button class:on={prefs.sidebar === 'compact'} onclick={() => set('sidebar', 'compact')}>Icons only</button>
+              <button class:on={prefs.sidebar === 'full'} aria-pressed={prefs.sidebar === 'full'} onclick={() => set('sidebar', 'full')}>Full</button>
+              <button class:on={prefs.sidebar === 'compact'} aria-pressed={prefs.sidebar === 'compact'} onclick={() => set('sidebar', 'compact')}>Icons only</button>
             </div>
           </div>
           <label class="row"><span>Poster size</span><input type="range" min="110" max="260" value={prefs.poster} oninput={(e) => set('poster', +e.currentTarget.value)} /><b class="legend">{prefs.poster}</b></label>
@@ -226,8 +230,8 @@
           <label class="row"><span>Text size</span><input type="range" min="12" max="19" value={prefs.font} oninput={(e) => set('font', +e.currentTarget.value)} /><b class="legend">{prefs.font}</b></label>
           <div class="row"><span>Animations</span>
             <div class="seg">
-              <button class:on={prefs.motion === 'on'} onclick={() => set('motion', 'on')}>On</button>
-              <button class:on={prefs.motion === 'off'} onclick={() => set('motion', 'off')}>Off</button>
+              <button class:on={prefs.motion === 'on'} aria-pressed={prefs.motion === 'on'} onclick={() => set('motion', 'on')}>On</button>
+              <button class:on={prefs.motion === 'off'} aria-pressed={prefs.motion === 'off'} onclick={() => set('motion', 'off')}>Off</button>
             </div>
           </div>
         </section>
@@ -236,20 +240,20 @@
           <div class="row"><span>Font</span>
             <div class="seg">
               {#each [['system', 'System'], ['humanist', 'Friendly'], ['serif', 'Classic'], ['mono', 'Code']] as [v, l]}
-                <button class:on={prefs.fontFamily === v} onclick={() => set('fontFamily', v as Prefs['fontFamily'])}>{l}</button>
+                <button class:on={prefs.fontFamily === v} aria-pressed={prefs.fontFamily === v} onclick={() => set('fontFamily', v as Prefs['fontFamily'])}>{l}</button>
               {/each}
             </div>
           </div>
           <div class="row"><span>Page background</span>
             <div class="seg">
-              <button class:on={prefs.bg === 'gradient'} onclick={() => set('bg', 'gradient')}>Accent glow</button>
-              <button class:on={prefs.bg === 'flat'} onclick={() => set('bg', 'flat')}>Flat</button>
+              <button class:on={prefs.bg === 'gradient'} aria-pressed={prefs.bg === 'gradient'} onclick={() => set('bg', 'gradient')}>Accent glow</button>
+              <button class:on={prefs.bg === 'flat'} aria-pressed={prefs.bg === 'flat'} onclick={() => set('bg', 'flat')}>Flat</button>
             </div>
           </div>
           <div class="row"><span>Text contrast</span>
             <div class="seg">
-              <button class:on={prefs.contrast === 'normal'} onclick={() => set('contrast', 'normal')}>Normal</button>
-              <button class:on={prefs.contrast === 'high'} onclick={() => set('contrast', 'high')}>High</button>
+              <button class:on={prefs.contrast === 'normal'} aria-pressed={prefs.contrast === 'normal'} onclick={() => set('contrast', 'normal')}>Normal</button>
+              <button class:on={prefs.contrast === 'high'} aria-pressed={prefs.contrast === 'high'} onclick={() => set('contrast', 'high')}>High</button>
             </div>
           </div>
         </section>
@@ -293,7 +297,7 @@
       <h3>Repos</h3>
       <p class="dim small">A repo is a link to a list of sources. Koma ships with none. Only add repos you trust: a source is a script that runs on your PC (sandboxed, with network access to the web only).</p>
       <div class="add">
-        <input class="field grow" placeholder="Paste a repo, module or Stremio addon link (https://…)" bind:value={newRepo} onkeydown={(e) => e.key === 'Enter' && addRepo()} />
+        <input class="field grow" placeholder="Paste a repo, module or Stremio addon link (https://…)" aria-label="Repo, module or Stremio addon link" bind:value={newRepo} onkeydown={(e) => e.key === 'Enter' && addRepo()} />
         <button class="btn primary" onclick={addRepo} disabled={adding || !newRepo.trim()}>{adding ? 'Checking…' : 'Add'}</button>
       </div>
       <h3>Android extensions</h3>
@@ -326,25 +330,25 @@
       {#if listing}
         <div class="lhead">
           <h3>Available from this repo <small class="dim">{matches.length} of {listing.entries.length}</small></h3>
-          <input class="field" placeholder="Search sources" bind:value={filter} />
+          <input class="field" placeholder="Search sources" aria-label="Search sources" bind:value={filter} />
         </div>
         <div class="filters">
           <div class="seg">
             {#each [['all', 'All'], ['anime', 'Anime'], ['manga', 'Manga']] as [v, l]}
-              <button class:on={fKind === v} onclick={() => { fKind = v as typeof fKind; fLang = ''; limit = 60 }}>{l}</button>
+              <button class:on={fKind === v} aria-pressed={fKind === v} onclick={() => { fKind = v as typeof fKind; fLang = ''; limit = 60 }}>{l}</button>
             {/each}
           </div>
           <div class="seg">
             {#each [['all', 'Any'], ['new', 'Not installed'], ['installed', 'Installed'], ['update', `Updates${updates ? ' ' + updates : ''}`]] as [v, l]}
-              <button class:on={fState === v} onclick={() => { fState = v as typeof fState; limit = 60 }}>{l}</button>
+              <button class:on={fState === v} aria-pressed={fState === v} onclick={() => { fState = v as typeof fState; limit = 60 }}>{l}</button>
             {/each}
           </div>
           <label class="chk"><input type="checkbox" bind:checked={showNsfw} /> Show 18+</label>
         </div>
         <div class="chips langs">
-          <button class="chip" class:on={fLang === ''} onclick={() => { fLang = ''; limit = 60 }}>All languages</button>
+          <button class="chip" class:on={fLang === ''} aria-pressed={fLang === ''} onclick={() => { fLang = ''; limit = 60 }}>All languages</button>
           {#each langList as [l, n]}
-            <button class="chip" class:on={fLang === l} onclick={() => { fLang = fLang === l ? '' : l; limit = 60 }}>{l} <small>{n}</small></button>
+            <button class="chip" class:on={fLang === l} aria-pressed={fLang === l} onclick={() => { fLang = fLang === l ? '' : l; limit = 60 }}>{l} <small>{n}</small></button>
           {/each}
         </div>
         {#if matches.some((e) => stateOf(e) !== 'installed') && matches.length <= 40}
@@ -408,6 +412,26 @@
         </ul>
       {/if}
     </section>
+  {:else if tab === 'content'}
+    <section class="narrow">
+      <h3>Home</h3>
+      <label class="row"><span>Show recommendations on Home</span><input type="checkbox" checked={behavior.reco} onchange={(e) => setReco(e.currentTarget.checked)} /></label>
+      <p class="dim small">Off, Home shows only what you’re watching and reading, plus trending. Your recommendations stay saved, so turning it back on brings them back.</p>
+      <h3>Hidden titles ({hidden.items.length})</h3>
+      {#if hidden.items.length === 0}
+        <p class="dim">Nothing hidden. Right-click a poster, or press its ⋯ button, and pick Hide from browsing to keep a title out of Browse, Discover and Home.</p>
+      {:else}
+        <p class="dim small">These stay out of Browse, Discover and recommendations. Your own lists still show them.</p>
+        <ul class="ext">
+          {#each hidden.items as h (h.kind + h.id)}
+            <li>
+              <span class="grow"><strong>{h.title}</strong> <small class="dim legend">{h.kind}</small></span>
+              <button class="btn" onclick={() => unhideTitle(h.kind, h.id)}>Show again</button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
   {:else if tab === 'playback'}
     <section class="narrow">
       <h3>Player</h3>
@@ -419,7 +443,7 @@
         <div class="grow"><strong>mpv</strong><small class={data.mpv ? 'ok' : 'dim'}>{data.mpv ? 'Found. Optional: used when you pick it, or from the player when a stream won’t play.' : 'Not found. Optional. Install mpv, or set its path below.'}</small></div>
       </div>
       <div class="add">
-        <input class="field grow" placeholder="Path to mpv (optional)" bind:value={mpvPath} />
+        <input class="field grow" placeholder="Path to mpv (optional)" aria-label="Path to mpv" bind:value={mpvPath} />
         <button class="btn" onclick={saveMpv}>Save</button>
       </div>
       <h3>Subtitles</h3>
@@ -491,7 +515,7 @@
     <section class="narrow">
       <h3>Downloads folder</h3>
       <div class="add">
-        <input class="field grow" placeholder="Default location" bind:value={dlDir} />
+        <input class="field grow" placeholder="Default location" aria-label="Downloads folder" bind:value={dlDir} />
         <button class="btn" onclick={saveDir}>Save</button>
         <button class="btn" onclick={() => api.openFolder('downloads')}><Icon name="folder" size={16} /> Open</button>
       </div>

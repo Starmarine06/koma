@@ -8,8 +8,8 @@
   import Icon from './Icon.svelte'
   import { activeAt, cleanCueText, parseCues, sniffFormat, type Cue } from './subs'
 
-  interface PTrack { id: string; label: string; kind: 'ext' | 'hls' | 'file'; url?: string; idx?: number; text?: string }
-  interface Init { tracks: PTrack[]; subId: string; subDelay: number; subStyle: string; subBg: string; subLocal: boolean; url: string; kind: 'hls' | 'dash' | 'file'; headers: [string, string][]; converted: boolean; time: number; paused: boolean; title: string; rate: number; volume: number }
+  interface PTrack { id: string; label: string; kind: 'ext' | 'hls' | 'file'; url?: string; idx?: number; text?: string; local?: boolean }
+  interface Init { tracks: PTrack[]; subId: string; subDelay: number; subStyle: string; subBg: string; subLocal: boolean; url: string; kind: 'hls' | 'dash' | 'file'; headers: [string, string][]; converted: boolean; time: number; paused: boolean; title: string; rate: number; volume: number; arrow: number; skip: number }
 
   let el: HTMLVideoElement | undefined = $state()
   let title = $state('')
@@ -32,9 +32,11 @@
   let menu = $state(false)
   let subDelay = 0
   let cues: Cue[] = []
-  let subRaf = 0
+  let subRaf: number | undefined
   let subToken = 0
   let jassub: any = null
+  let arrow = 5 // seconds for the arrow keys, from the player's settings
+  let vol = $state(1)
   const win = getCurrentWindow()
 
   function wake() { bar = true; clearTimeout(hide); hide = window.setTimeout(() => { if (playing) bar = false }, 2500) }
@@ -63,7 +65,7 @@
     subId = id
     subHtml = []
     cues = []
-    cancelAnimationFrame(subRaf)
+    clearTimeout(subRaf)
     try { await jassub?.destroy?.() } catch { /* gone */ }
     jassub = null
     if (el) for (const t of Array.from(el.textTracks)) if (t.mode === 'showing') t.mode = 'hidden'
@@ -79,10 +81,17 @@
         const tt = Array.from(el.textTracks).find((x) => x.kind === 'subtitles' || x.kind === 'captions')
         if (!tt) return
         tt.mode = 'hidden'
-        tt.oncuechange = () => { subHtml = Array.from(tt.activeCues ?? []).map((c: any) => cleanCueText(c.text)) }
+        // read the cues here so the subtitle delay applies to them too
+        const tick = () => {
+          const at = (el?.currentTime ?? 0) - subDelay
+          const a = Array.from(tt.cues ?? []).filter((c: any) => c.startTime <= at && c.endTime > at).map((c: any) => cleanCueText(c.text))
+          if (a.join('|') !== subHtml.join('|')) subHtml = a
+          subRaf = window.setTimeout(tick, 100)
+        }
+        tick()
         return
       }
-      const text = t.text ?? (await (await fetch(local ? t.url! : stream(t.url!, headers))).text())
+      const text = t.text ?? (await (await fetch(local || t.local ? t.url! : stream(t.url!, headers))).text())
       if (my !== subToken) return
       if (sniffFormat(text, t.url ?? '') === 'ass') {
         const { default: JASSUB } = await import('jassub')
@@ -97,7 +106,7 @@
             const a = activeAt(cues, el.currentTime - subDelay).map((c) => c.html)
             if (a.join('|') !== subHtml.join('|')) subHtml = a
           }
-          subRaf = requestAnimationFrame(tick)
+          subRaf = window.setTimeout(tick, 100)
         }
         tick()
       }
@@ -112,6 +121,8 @@
     subStyle = i.subStyle
     subBg = i.subBg
     subDelay = i.subDelay
+    arrow = i.arrow || 5
+    vol = i.volume
     if (!el) return
     // subtitles start once the stream is attached, on the same track as the main player
     queueMicrotask(() => setTimeout(() => { if (i.subId !== 'off') selectSub(i.subId) }, i.kind === 'hls' ? 1200 : 0))
@@ -150,9 +161,9 @@
   async function finish(back: boolean) {
     if (done) return
     done = true
-    cancelAnimationFrame(subRaf)
+    clearTimeout(subRaf)
     try { jassub?.destroy?.() } catch { /* gone */ }
-    await emit('pip-closed', { time: el?.currentTime ?? 0, ended: !!el?.ended, back, sub: subId })
+    await emit('pip-closed', { time: el?.currentTime ?? 0, ended: !!el?.ended, back, sub: subId, volume: el?.volume ?? vol })
     try { hls?.destroy() } catch { /* gone */ }
     try { dash?.destroy() } catch { /* gone */ }
     if (blobUrl) URL.revokeObjectURL(blobUrl)
@@ -173,12 +184,16 @@
   const toggle = () => (el?.paused ? el.play() : el?.pause())
   const clock = (s: number) => { s = Math.max(0, Math.floor(s)); const m = Math.floor(s / 60); return `${m}:${String(s % 60).padStart(2, '0')}` }
   function seek(e: Event) { if (el) el.currentTime = Number((e.target as HTMLInputElement).value) }
+  // the main window's volume is the one that counts: this only changes the mini window and is handed back on close
+  function setVol(v: number) { vol = Math.min(1, Math.max(0, Math.round(v * 100) / 100)); if (el) el.volume = vol }
   function onKey(e: KeyboardEvent) {
     if (e.key === ' ') { e.preventDefault(); toggle() }
     else if (e.key === 'Escape') { if (menu) menu = false; else finish(false) }
     else if (e.key.toLowerCase() === 'c' && tracks.length) selectSub(subId === 'off' ? tracks[0].id : 'off')
-    else if (e.key === 'ArrowRight' && el) el.currentTime += 10
-    else if (e.key === 'ArrowLeft' && el) el.currentTime -= 10
+    else if (e.key === 'ArrowRight' && el) el.currentTime += arrow
+    else if (e.key === 'ArrowLeft' && el) el.currentTime -= arrow
+    else if (e.key === 'ArrowUp') setVol(vol + 0.05)
+    else if (e.key === 'ArrowDown') setVol(vol - 0.05)
     wake()
   }
 </script>
@@ -211,6 +226,7 @@
     <span class="c">{clock(time)}</span>
     <input type="range" min="0" max={duration || 0} step="0.5" value={time} oninput={seek} aria-label="Seek" />
     <span class="c">{clock(duration)}</span>
+    <input class="vol" type="range" min="0" max="1" step="0.05" value={vol} oninput={(e) => setVol(Number(e.currentTarget.value))} aria-label="Volume" />
     {#if tracks.length}<button class:on={subId !== 'off'} onclick={() => (menu = !menu)} aria-label="Subtitles" title="Subtitles (C)"><Icon name="cc" size={17} /></button>{/if}
   </div>
 </div>
@@ -228,6 +244,7 @@
   button:hover { background: #fff3; }
   .c { font-size: 0.7rem; opacity: 0.85; min-width: 2.4em; text-align: center; }
   input[type='range'] { flex: 1; accent-color: var(--accent, #19c8ff); height: 4px; }
+  input.vol { flex: 0 0 64px; }
   button.on { color: var(--accent, #19c8ff); }
   .subs { position: absolute; left: 4%; right: 4%; bottom: 6%; display: grid; justify-items: center; gap: 2px; pointer-events: none; transition: bottom 0.18s; }
   .subs.lifted { bottom: 44px; }

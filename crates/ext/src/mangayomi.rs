@@ -225,29 +225,30 @@ impl MangayomiSource {
         serde_json::from_str(&out).map_err(|e| SourceError::Data(e.to_string()))
     }
 
-    fn page(v: Value) -> EntryPage {
-        let entries = v
+    /// A page of titles. A script that doesn't return a `list` is an error, not an empty page: an empty grid
+    /// would look like "nothing here" when the script is broken.
+    fn page(v: Value) -> SourceResult<EntryPage> {
+        let list = v
             .get("list")
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|e| {
-                        Some(Entry {
-                            title: s(e, &["name", "title"])?,
-                            url: s(e, &["link", "url"])?,
-                            image: s(e, &["imageUrl", "image", "cover"]),
-                        })
-                    })
-                    .collect()
+            .ok_or_else(|| SourceError::Data("the source returned no list of titles".into()))?;
+        let entries = list
+            .iter()
+            .filter_map(|e| {
+                Some(Entry {
+                    title: s(e, &["name", "title"])?,
+                    url: s(e, &["link", "url"])?,
+                    image: s(e, &["imageUrl", "image", "cover"]),
+                })
             })
-            .unwrap_or_default();
-        EntryPage {
+            .collect();
+        Ok(EntryPage {
             entries,
             has_next: v
                 .get("hasNextPage")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-        }
+        })
     }
 }
 
@@ -258,19 +259,15 @@ impl Source for MangayomiSource {
     }
 
     async fn popular(&self, page: u32) -> SourceResult<EntryPage> {
-        Ok(Self::page(self.call("getPopular", json!([page])).await?))
+        Self::page(self.call("getPopular", json!([page])).await?)
     }
 
     async fn latest(&self, page: u32) -> SourceResult<EntryPage> {
-        Ok(Self::page(
-            self.call("getLatestUpdates", json!([page])).await?,
-        ))
+        Self::page(self.call("getLatestUpdates", json!([page])).await?)
     }
 
     async fn search(&self, query: &str, page: u32) -> SourceResult<EntryPage> {
-        Ok(Self::page(
-            self.call("search", json!([query, page, []])).await?,
-        ))
+        Self::page(self.call("search", json!([query, page, []])).await?)
     }
 
     async fn prefs(&self) -> SourceResult<Vec<Pref>> {

@@ -101,7 +101,13 @@ fn write_cache(file: &std::path::Path, v: &(u64, u64, &koma_tracker::reco::Input
 
 async fn fetch_inputs(state: AniList, user_id: u64, recent: std::collections::HashMap<u64, f32>, file: std::path::PathBuf, now: u64) -> Result<koma_tracker::reco::Inputs, String> {
     let inp = compact(state.reco_inputs(user_id, &recent).await.map_err(|e| e.to_string())?);
-    write_cache(&file, &(now, user_id, &inp));
+    // compressing and writing the cache is file I/O, so it runs off the async workers
+    let inp = tauri::async_runtime::spawn_blocking(move || {
+        write_cache(&file, &(now, user_id, &inp));
+        inp
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(inp)
 }
 
@@ -111,7 +117,10 @@ async fn reco_inputs_cached(app: &tauri::AppHandle, state: &AniList, user_id: u6
     use std::sync::atomic::Ordering;
     let file = data_dir(app).join("reco_cache.json");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let cached = read_cache(&file);
+    let cached = {
+        let f = file.clone();
+        tauri::async_runtime::spawn_blocking(move || read_cache(&f)).await.ok().flatten()
+    };
     let recent_map: std::collections::HashMap<u64, f32> = recent.into_iter().collect();
     let inputs = match cached {
         Some((at, uid, mut inp)) if !refresh && uid == user_id && inp.candidates.iter().any(|c| c.trend > 0.0) && inp.candidates.iter().any(|c| c.aired > 0) => {
@@ -169,7 +178,7 @@ async fn reco_feed(app: tauri::AppHandle, state: Tracker<'_>, user_id: u64, rece
 
 /// "dismiss" (not interested), "open" (clicked into it) or "undo" (take a dismissal back).
 #[tauri::command]
-fn reco_feedback(app: tauri::AppHandle, id: u64, action: String) {
+async fn reco_feedback(app: tauri::AppHandle, id: u64, action: String) {
     let mut sig = signals_load(&app);
     match action.as_str() {
         "dismiss" => {
@@ -279,27 +288,33 @@ async fn session(state: Tracker<'_>, db: Db<'_>) -> Result<Option<Viewer>, Strin
     }
     match state.viewer().await {
         Ok(v) => Ok(Some(v)),
-        Err(_) => {
+        // Only AniList refusing the token ends the sign-in. A network drop or an outage keeps the token, so the
+        // next launch signs in again without a new login.
+        Err(e) if e.is_auth() => {
             state.set_token(None);
-            let _ = db.remove("token");
+            let _ = db.save_token(None);
             Ok(None)
         }
+        Err(_) => Ok(None),
     }
 }
 
 #[tauri::command]
 async fn login(app: tauri::AppHandle, state: Tracker<'_>, db: Db<'_>) -> Result<Viewer, String> {
-    let wait = tauri::async_runtime::spawn_blocking(|| {
-        oauth::wait_for_token(oauth::PORT, Duration::from_secs(180))
-    });
+    // Open the browser first: if that fails, no callback listener is left bound on the port.
+    // The user needs seconds to sign in before AniList redirects, so the listener is ready in time.
     app.opener()
         .open_url(oauth::auth_url(), None::<&str>)
         .map_err(|e| e.to_string())?;
-    let token = wait.await.map_err(|e| e.to_string())??;
+    let token = tauri::async_runtime::spawn_blocking(|| {
+        oauth::wait_for_token(oauth::PORT, Duration::from_secs(180))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     state.set_token(Some(token.clone()));
     match state.viewer().await {
         Ok(v) => {
-            db.set("token", &token).map_err(|e| e.to_string())?;
+            db.save_token(Some(&token)).map_err(|e| e.to_string())?;
             Ok(v)
         }
         Err(e) => {
@@ -312,7 +327,7 @@ async fn login(app: tauri::AppHandle, state: Tracker<'_>, db: Db<'_>) -> Result<
 #[tauri::command]
 fn logout(state: Tracker<'_>, db: Db<'_>) -> Result<(), String> {
     state.set_token(None);
-    db.remove("token").map_err(|e| e.to_string())
+    db.save_token(None).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -458,7 +473,7 @@ fn koma_pictures(app: &tauri::AppHandle, folder: Option<&str>) -> Result<std::pa
 
 /// Saves a PNG (a recap card or story page) into Pictures\Koma, optionally in a sub-folder, and returns where it went.
 #[tauri::command]
-fn save_png(app: tauri::AppHandle, name: String, bytes: Vec<u8>, folder: Option<String>) -> Result<String, String> {
+async fn save_png(app: tauri::AppHandle, name: String, bytes: Vec<u8>, folder: Option<String>) -> Result<String, String> {
     let clean = safe_part(&name);
     if !clean.ends_with(".png") || bytes.len() > 20_000_000 {
         return Err("not a PNG I can save".into());
@@ -472,7 +487,7 @@ fn save_png(app: tauri::AppHandle, name: String, bytes: Vec<u8>, folder: Option<
 
 /// Opens a folder under Pictures\Koma in Explorer.
 #[tauri::command]
-fn open_pictures(app: tauri::AppHandle, folder: String) -> Result<(), String> {
+async fn open_pictures(app: tauri::AppHandle, folder: String) -> Result<(), String> {
     let dir = koma_pictures(&app, Some(&folder))?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     app.opener()
@@ -540,7 +555,7 @@ struct ShareTarget {
 }
 
 #[tauri::command]
-fn share_targets() -> Vec<ShareTarget> {
+async fn share_targets() -> Vec<ShareTarget> {
     SHARE_IDS
         .iter()
         .filter_map(|id| {
@@ -552,7 +567,7 @@ fn share_targets() -> Vec<ShareTarget> {
 
 /// Opens the chosen app (or its website when the app isn't there) with a short message ready. Only these targets exist: no arbitrary links.
 #[tauri::command]
-fn share_open(app: tauri::AppHandle, target: String, text: String) -> Result<String, String> {
+async fn share_open(app: tauri::AppHandle, target: String, text: String) -> Result<String, String> {
     let text: String = text.chars().take(280).collect();
     let (_, scheme, app_url, web_url) = share_def(&target, &percent_encode(&text)).ok_or("unknown share target")?;
     let (url, via) = match (scheme, app_url) {
@@ -564,7 +579,7 @@ fn share_open(app: tauri::AppHandle, target: String, text: String) -> Result<Str
 }
 
 #[tauri::command]
-fn open_folder(app: tauri::AppHandle, db: Db<'_>, which: String) -> Result<(), String> {
+async fn open_folder(app: tauri::AppHandle, db: Db<'_>, which: String) -> Result<(), String> {
     let path = match which.as_str() {
         "downloads" => downloads::root(&app, &db),
         _ => data_dir(&app),
@@ -761,6 +776,7 @@ pub fn run() {
             downloads::download_subs,
             downloads::save_screenshot,
             transcode::transcode_open,
+            transcode::transcode_subs,
             transcode::transcode_stop,
             release::browse_season,
             release::browse_find,
@@ -809,8 +825,12 @@ pub fn run() {
             transcode::clean(app.handle());
             let dir = data_dir(app.handle());
             std::fs::create_dir_all(&dir)?;
-            let store = Store::open(&dir.join("koma.db"))?;
-            if let Ok(Some(t)) = store.get("token") {
+            // a damaged database is set aside (kept as koma.db.damaged-*) and a new one is made, so the app still opens
+            let (store, set_aside) = Store::open_recovering(&dir.join("koma.db"))?;
+            if let Some(p) = set_aside {
+                eprintln!("koma: the database was damaged and has been moved to {}", p.display());
+            }
+            if let Some(t) = store.load_token() {
                 app.state::<AniList>().set_token(Some(t));
             }
             app.manage(store);

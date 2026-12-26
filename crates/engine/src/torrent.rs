@@ -80,12 +80,16 @@ impl Torrents {
     }
 
     /// Adds the magnet, waits for its file list, and returns a local URL for the file to play.
+    /// Only magnet links are accepted: a plain http URL would make the torrent engine fetch arbitrary addresses.
     /// `url` is a magnet link, optionally ending in `#idx=N` to name the file.
     pub async fn open(self: &Arc<Self>, url: &str) -> Result<String, String> {
         let (magnet, idx) = match url.split_once("#idx=") {
             Some((m, i)) => (m, i.parse::<usize>().ok()),
             None => (url, None),
         };
+        if !magnet_ok(magnet) {
+            return Err("that isn't a torrent (magnet) link".into());
+        }
         let session = self.session().await?.clone();
         // one title at a time
         let old: Vec<Handle> = self.active.lock().unwrap().drain().map(|x| x.1).collect();
@@ -250,5 +254,30 @@ mod tests {
         assert_eq!(b.len(), 1048576);
         println!("progress {:?}", t.progress());
         t.stop().await;
+    }
+}
+
+/// A magnet link with a BitTorrent info hash: the only kind of torrent source the app accepts.
+pub fn magnet_ok(m: &str) -> bool {
+    let Some(query) = m.strip_prefix("magnet:?") else { return false };
+    query.split('&').any(|kv| {
+        kv.strip_prefix("xt=urn:btih:")
+            .is_some_and(|h| (h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit())) || (h.len() == 32 && h.bytes().all(|b| b.is_ascii_alphanumeric())))
+    })
+}
+
+#[cfg(test)]
+mod magnet_tests {
+    use super::magnet_ok;
+
+    #[test]
+    fn only_magnets_with_an_info_hash_pass() {
+        let hex = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=x";
+        assert!(magnet_ok(hex));
+        assert!(magnet_ok("magnet:?dn=x&xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
+        assert!(!magnet_ok("http://127.0.0.1:8080/secret"));
+        assert!(!magnet_ok("file:///C:/Windows/win.ini"));
+        assert!(!magnet_ok("magnet:?xt=urn:btih:xyz"));
+        assert!(!magnet_ok("magnet:?xt=urn:sha1:0123456789abcdef0123456789abcdef01234567"));
     }
 }

@@ -175,7 +175,7 @@
                     <span class="tick">{#if inLists.includes(l.id)}<Icon name="check" size={14} />{/if}</span>{l.name}<small class="dim">{l.count}</small>
                   </button>
                 {/each}
-                <div class="newl"><input class="field" placeholder="New list" bind:value={newList} onkeydown={(e) => e.key === 'Enter' && makeList()} /><button class="btn icon" onclick={makeList} aria-label="Create list"><Icon name="plus" size={16} /></button></div>
+                <div class="newl"><input class="field" placeholder="New list" aria-label="Name for a new list" bind:value={newList} onkeydown={(e) => e.key === 'Enter' && makeList()} /><button class="btn icon" onclick={makeList} aria-label="Create list"><Icon name="plus" size={16} /></button></div>
               </div>
             {/if}
           </div>
@@ -188,8 +188,8 @@
               <label>Rating<Stars value={lRating} size={24} onchange={(v) => (lRating = v)} /></label>
               <label class="chk"><input type="checkbox" bind:checked={lRewatch} /> Rewatch</label>
             </div>
-            <textarea class="field" rows="3" placeholder="Add a review…" bind:value={lReview}></textarea>
-            <input class="field" placeholder="Tags, separated by commas" bind:value={lTags} />
+            <textarea class="field" rows="3" placeholder="Add a review…" aria-label="Review" bind:value={lReview}></textarea>
+            <input class="field" placeholder="Tags, separated by commas" aria-label="Tags, separated by commas" bind:value={lTags} />
             <div class="log-row"><button class="btn primary" onclick={saveLog} disabled={!lDate}>Save to diary</button><button class="btn ghost" onclick={() => (logging = false)}>Cancel</button></div>
           </div>
         {/if}
@@ -198,7 +198,7 @@
 
     <section class="blk">
       <h2 class="legend">Your review</h2>
-      <textarea class="field rev" rows="3" placeholder="What did you think?" bind:value={review} oninput={() => (reviewDirty = true)}></textarea>
+      <textarea class="field rev" rows="3" placeholder="What did you think?" aria-label="Your review" bind:value={review} oninput={() => (reviewDirty = true)}></textarea>
       {#if reviewDirty}<button class="btn" onclick={saveReview}>Save review</button>{/if}
     </section>
 
@@ -232,7 +232,7 @@
     {#if d.kind === 'series' && d.episodes.length}
       <section class="blk">
         <div class="eh"><h2 class="legend">Episodes</h2>
-          <div class="seasons">{#each seasons as s}<button class="chip" class:on={season === s} onclick={() => (season = s)}>{s === 0 ? 'Specials' : `Season ${s}`}</button>{/each}</div>
+          <div class="seasons">{#each seasons as s}<button class="chip" class:on={season === s} aria-pressed={season === s} onclick={() => (season = s)}>{s === 0 ? 'Specials' : `Season ${s}`}</button>{/each}</div>
         </div>
         <ul class="eps">
           {#each eps as e (e.season + ':' + e.number)}

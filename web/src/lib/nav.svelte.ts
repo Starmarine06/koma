@@ -68,8 +68,9 @@ export function openSource(s: { id: string; url: string; title: string; kind: Ki
   push({ page: current().page, source: s })
 }
 
+/** Opens Browse's search without throwing away where you were: Back still returns to it. */
 export function search() {
-  nav.stack = [{ page: 'browse' }]
-  nav.forward = []
+  const c = current()
+  if (c.page !== 'browse' || Object.keys(c).length > 1) push({ page: 'browse' })
   nav.focusSearch++
 }

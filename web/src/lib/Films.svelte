@@ -7,6 +7,8 @@
   import { openFilm } from './nav.svelte'
   import { toast } from './toast.svelte'
   import { errText } from './util'
+  import { near } from './near'
+  import { askConfirm } from './confirm.svelte'
 
   const GENRES = ['Action', 'Adventure', 'Animation', 'Biography', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family', 'Fantasy', 'History', 'Horror', 'Music', 'Mystery', 'Romance', 'Sci-Fi', 'Sport', 'Thriller', 'War', 'Western']
   type Tab = 'find' | 'diary' | 'watchlist' | 'liked' | 'watched' | 'lists' | 'stats'
@@ -25,7 +27,15 @@
   let error = $state('')
   let skip = $state(0)
   let more = $state(false)
+  // the grid draws 50 at a time; the next page is fetched once everything loaded so far is on screen
+  let limit = $state(50)
   let gen = 0
+
+  function grow() {
+    if (loading || st.tab !== 'find') return
+    if (tiles.length > limit) limit += 50
+    else if (more) load(false)
+  }
 
   async function load(reset = true) {
     const my = ++gen
@@ -33,7 +43,7 @@
     error = ''
     try {
       if (st.tab === 'find') {
-        if (reset) { skip = 0; tiles = []; more = false }
+        if (reset) { skip = 0; tiles = []; more = false; limit = 50 }
         const next = reset ? 0 : skip + 50
         const r = await api.filmBrowse({ kind: st.kind, catalog: st.catalog, genre: st.genre || undefined, search: st.q.trim() || undefined, skip: next })
         if (my !== gen) return
@@ -78,6 +88,7 @@
   const diaryYears = $derived.by(() => { const y = new Set<string>([thisYear]); for (const d of diary) y.add(d.watched_on.slice(0, 4)); return [...y].sort().reverse() })
 
   async function removeEntry(id: number) {
+    if (!(await askConfirm('Remove this entry from your diary? Its rating and review go with it.'))) return
     await api.filmDiaryRemove(id)
     load(false)
   }
@@ -89,7 +100,8 @@
     try { st.listId = await api.filmListCreate(newName); newName = ''; await load() } catch (e) { toast(errText(e), 'error') }
   }
   const openList = $derived(lists.find((l) => l.id === st.listId))
-  async function deleteList(id: number) {
+  async function deleteList(id: number, name: string) {
+    if (!(await askConfirm(`Delete “${name}”? The titles stay in your diary and watchlist, only the list goes.`))) return
     await api.filmListEdit(id, { delete: true })
     st.listId = 0
     await load()
@@ -101,6 +113,7 @@
 
   // ---- import and export ----
   let importing = $state(false)
+  let fileInput: HTMLInputElement | undefined = $state()
   let kindOfFile = $state('diary')
   let fileText = $state('')
   let fileName = $state('')
@@ -166,16 +179,16 @@
     <h1>Films</h1>
     {#if st.tab === 'find' || st.tab === 'watchlist' || st.tab === 'liked' || st.tab === 'watched'}
       <div class="seg">
-        <button class:on={st.kind === 'movie'} onclick={() => (st.kind = 'movie')}>Movies</button>
-        <button class:on={st.kind === 'series'} onclick={() => (st.kind = 'series')}>Series</button>
+        <button class:on={st.kind === 'movie'} aria-pressed={st.kind === 'movie'} onclick={() => (st.kind = 'movie')}>Movies</button>
+        <button class:on={st.kind === 'series'} aria-pressed={st.kind === 'series'} onclick={() => (st.kind = 'series')}>Series</button>
       </div>
     {/if}
     <button class="btn ghost" onclick={() => (importing = !importing)} aria-expanded={importing}><Icon name="upload" size={15} /> Import / export</button>
   </div>
 
-  <div class="tabs" role="tablist">
+  <div class="tabs" role="group" aria-label="Films view">
     {#each TABS as [id, label, icon]}
-      <button role="tab" aria-selected={st.tab === id} class="tab" class:on={st.tab === id} onclick={() => (st.tab = id)}><Icon name={icon} size={15} /> {label}</button>
+      <button aria-pressed={st.tab === id} class="tab" class:on={st.tab === id} onclick={() => (st.tab = id)}><Icon name={icon} size={15} /> {label}</button>
     {/each}
   </div>
 
@@ -185,7 +198,8 @@
         <h2 class="legend">Import from Letterboxd</h2>
         <p class="dim">On Letterboxd, open Settings, then Data, then Export your data. Choose a CSV from the zip (diary, ratings, watched, watchlist or likes).</p>
         <div class="io-row">
-          <label class="btn">Choose CSV…<input type="file" accept=".csv,text/csv" onchange={pick} hidden /></label>
+          <button class="btn" onclick={() => fileInput?.click()}><Icon name="upload" size={15} /> Choose CSV…</button>
+          <input bind:this={fileInput} type="file" accept=".csv,text/csv" onchange={pick} hidden tabindex="-1" />
           {#if fileName}<span class="dim">{fileName}</span>{/if}
           <select class="field" bind:value={kindOfFile} aria-label="What this file holds" disabled={!fileText}>
             <option value="diary">Diary (with dates)</option><option value="ratings">Ratings</option><option value="watched">Watched</option><option value="watchlist">Watchlist</option><option value="likes">Liked films</option>
@@ -221,9 +235,9 @@
 
   {:else if st.tab === 'find'}
     <div class="bar-row">
-      <input class="field q" placeholder="Search {st.kind === 'movie' ? 'movies' : 'series'}" bind:value={st.q} />
+      <input class="field q" placeholder="Search {st.kind === 'movie' ? 'movies' : 'series'}" aria-label="Search {st.kind === 'movie' ? 'movies' : 'series'}" bind:value={st.q} />
       {#if !st.q.trim()}
-        <div class="seg"><button class:on={st.catalog === 'top'} onclick={() => (st.catalog = 'top')}>Popular</button><button class:on={st.catalog === 'year'} onclick={() => (st.catalog = 'year')}>New</button></div>
+        <div class="seg"><button class:on={st.catalog === 'top'} aria-pressed={st.catalog === 'top'} onclick={() => (st.catalog = 'top')}>Popular</button><button class:on={st.catalog === 'year'} onclick={() => (st.catalog = 'year')}>New</button></div>
         <select class="field" bind:value={st.genre} aria-label="Genre"><option value="">Any genre</option>{#each GENRES as g}<option value={g}>{g}</option>{/each}</select>
       {/if}
     </div>
@@ -232,7 +246,10 @@
     {:else if tiles.length === 0}
       <div class="empty"><h2>Nothing found</h2><p>Try another title or genre.</p></div>
     {:else}
-      <div class="grid" class:busy={loading}>{#each tiles as t (t.imdb)}<FilmTile film={t} onopen={() => openFilm(t.imdb, t.kind)} />{/each}</div>
+      <div class="grid" class:busy={loading}>{#each tiles.slice(0, limit) as t (t.imdb)}<FilmTile film={t} onopen={() => openFilm(t.imdb, t.kind)} />{/each}</div>
+      {#if tiles.length > limit || more}
+        {#key `${limit}-${tiles.length}`}<div class="sentinel" use:near={grow}></div>{/key}
+      {/if}
       {#if more}<div class="more"><button class="btn" onclick={() => load(false)} disabled={loading}>{loading ? 'Loading…' : 'Load more'}</button></div>{/if}
     {/if}
 
@@ -282,7 +299,7 @@
       <div class="bar-row">
         <button class="btn ghost" onclick={() => (st.listId = 0)}><Icon name="back" size={15} /> All lists</button>
         <h2 class="listname selectable">{openList.name}</h2>
-        <button class="btn danger" onclick={() => deleteList(openList.id)}><Icon name="trash" size={15} /> Delete list</button>
+        <button class="btn danger" onclick={() => deleteList(openList.id, openList.name)}><Icon name="trash" size={15} /> Delete list</button>
       </div>
       {#if openList.description}<p class="dim selectable pad">{openList.description}</p>{/if}
       {#if listFilms.length === 0}
@@ -296,7 +313,7 @@
       {/if}
     {:else}
       <div class="bar-row">
-        <input class="field q" placeholder="Name a new list" bind:value={newName} onkeydown={(e) => e.key === 'Enter' && createList()} />
+        <input class="field q" placeholder="Name a new list" aria-label="Name for a new list" bind:value={newName} onkeydown={(e) => e.key === 'Enter' && createList()} />
         <button class="btn primary" onclick={createList} disabled={!newName.trim()}><Icon name="plus" size={15} /> Create list</button>
       </div>
       {#if lists.length === 0 && !loading}
@@ -366,6 +383,7 @@
   .q { flex: 1; min-width: 200px; }
   .lead { margin-right: auto; font-size: 0.88rem; }
   .busy { opacity: 0.6; transition: opacity 0.15s; }
+  .sentinel { height: 1px; }
   .more { display: flex; justify-content: center; padding: var(--s5); }
   .count { font-size: 0.84rem; margin-bottom: var(--s3); }
   .pad { padding-bottom: var(--s4); }

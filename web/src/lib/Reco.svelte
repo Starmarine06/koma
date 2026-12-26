@@ -10,6 +10,7 @@
   import type { Tip } from './tipstate.svelte'
   import { statusBadge } from './cardinfo.svelte'
   import { toast } from './toast.svelte'
+  import { isHidden } from './hidden.svelte'
 
   let next = $state<api.Rec[]>([])
   let shelves = $state<api.Shelf[]>([])
@@ -31,7 +32,7 @@
 
   // today's pick is stable, and "Another" walks down the shortlist
   const day = Math.floor(Date.now() / 86_400_000)
-  const shortlist = $derived(next.slice(0, 5))
+  const shortlist = $derived(next.filter((r) => !isHidden('anime', r.item.id)).slice(0, 5))
   const feature = $derived(shortlist.length ? shortlist[(day + pick) % shortlist.length] : null)
 
   async function load(refresh = false) {
@@ -124,13 +125,13 @@
 
   {#if shelves.length}
     {#each shelves as sh (sh.id)}
-      {@const items = sh.items.filter((x) => !listed(x))}
+      {@const items = sh.items.filter((x) => !listed(x) && !isHidden('anime', x.item.id))}
       {#if items.length >= 3}
       <section>
         <h2 class="sec legend">{sh.title}</h2>
         <div class="shelf">
           {#each items as r (r.item.id)}
-            <Label title={r.item.title} image={r.item.cover} caption="{r.matched}% match · {r.traits.slice(0, 2).join(', ')}" onopen={() => open(r.item.id)} onplay={() => play(r)} mid={r.item.id} extra={[hide(r), why(r)]} badge={badge(r)} tip={tip(r)} />
+            <Label title={r.item.title} image={r.item.cover} caption="{r.matched}% match · {r.traits.slice(0, 2).join(', ')}" score={r.item.avg} onopen={() => open(r.item.id)} onplay={() => play(r)} mid={r.item.id} extra={[hide(r), why(r)]} badge={badge(r)} tip={tip(r)} />
           {/each}
         </div>
       </section>

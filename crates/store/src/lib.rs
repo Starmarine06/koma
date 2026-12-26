@@ -1,5 +1,6 @@
 //! Local persistence: settings (including the tracker token) and watch/read progress.
 pub mod films;
+pub mod secret;
 pub mod watch;
 use koma_core::Progress;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -9,6 +10,11 @@ use std::sync::Mutex;
 pub struct Store {
     conn: Mutex<Connection>,
 }
+
+/// Version of the tables this build expects, stored in SQLite's `user_version`. A database from before
+/// versioning reports 0 and already has version 1's tables. Future changes add a step that runs only
+/// when the stored version is lower, so each one happens exactly once.
+pub const SCHEMA_VERSION: i64 = 1;
 
 pub type StoreError = rusqlite::Error;
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -20,6 +26,39 @@ impl Store {
 
     pub fn in_memory() -> Result<Self> {
         Self::from_conn(Connection::open_in_memory()?)
+    }
+
+    /// Opens the database. A damaged file (not a database, or corrupt) is moved aside with its
+    /// `-wal` and `-shm` companions and a new one is created, so the app still starts. Returns where
+    /// the damaged file went. Any other error, such as a lock held by another instance, leaves the file alone.
+    pub fn open_recovering(path: &Path) -> Result<(Self, Option<std::path::PathBuf>)> {
+        let err = match Self::open(path) {
+            Ok(store) => return Ok((store, None)),
+            Err(err) => err,
+        };
+        let damaged = matches!(
+            &err,
+            rusqlite::Error::SqliteFailure(e, _)
+                if matches!(e.code, rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
+        );
+        if !damaged {
+            return Err(err);
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let aside = path.with_extension(format!("damaged-{stamp}"));
+        if std::fs::rename(path, &aside).is_err() {
+            return Err(err);
+        }
+        for suffix in ["-wal", "-shm"] {
+            let companion = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            if companion.exists() {
+                let _ = std::fs::rename(&companion, format!("{}{suffix}", aside.display()));
+            }
+        }
+        Ok((Self::open(path)?, Some(aside)))
     }
 
     fn from_conn(conn: Connection) -> Result<Self> {
@@ -52,6 +91,11 @@ impl Store {
         )?;
         conn.execute_batch(watch::SCHEMA)?;
         conn.execute_batch(films::SCHEMA)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < SCHEMA_VERSION {
+            // migrations from older versions go here, in order, before the stamp below
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -130,6 +174,15 @@ pub struct InstalledRow {
     pub repo: Option<String>,
 }
 
+/// An installed extension that a new install would overwrite: same id and format, but from another
+/// repository (or a different origin). Installs are keyed by the id a script declares, and two repositories
+/// can declare the same one, so the new install must not silently replace the other.
+pub fn conflicting_install<'a>(installed: &'a [InstalledRow], new: &InstalledRow) -> Option<&'a InstalledRow> {
+    installed
+        .iter()
+        .find(|r| r.id == new.id && r.format == new.format && r.repo != new.repo)
+}
+
 pub struct ExtensionRecord<'a> {
     pub row: &'a InstalledRow,
     pub code: &'a str,
@@ -193,6 +246,20 @@ impl Store {
             params![r.id, r.format, r.name, r.lang, r.kind, r.version, r.nsfw as i64, r.icon, e.code, e.manifest, r.repo],
         )?;
         Ok(())
+    }
+
+    /// Refuses an install that would replace an extension from another origin. Reinstalling or updating
+    /// from the same origin still goes through, as before.
+    pub fn check_install_origin(&self, row: &InstalledRow) -> std::result::Result<(), String> {
+        let all = self.installed().map_err(|e| e.to_string())?;
+        match conflicting_install(&all, row) {
+            Some(other) => Err(format!(
+                "{} is already installed from another repository ({}); remove it first",
+                other.name,
+                other.repo.as_deref().unwrap_or("added by URL")
+            )),
+            None => Ok(()),
+        }
     }
 
     pub fn installed(&self) -> Result<Vec<InstalledRow>> {
@@ -443,9 +510,80 @@ mod tests {
     }
 
     #[test]
+    fn a_new_database_is_stamped_and_reopens() {
+        let s = Store::in_memory().unwrap();
+        let v: i64 = s.conn.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_and_replaced() {
+        let dir = std::env::temp_dir().join(format!("koma-store-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("koma.db");
+        std::fs::write(&path, b"this is not a sqlite database at all, just text padding padding padding").unwrap();
+        let (store, aside) = Store::open_recovering(&path).unwrap();
+        let aside = aside.expect("the damaged file is kept");
+        assert!(aside.exists());
+        store.set("k", "v").unwrap();
+        assert_eq!(store.get("k").unwrap().as_deref(), Some("v"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_healthy_file_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("koma-store-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("koma.db");
+        {
+            let (s, aside) = Store::open_recovering(&path).unwrap();
+            assert!(aside.is_none());
+            s.set("k", "kept").unwrap();
+        }
+        let (s, aside) = Store::open_recovering(&path).unwrap();
+        assert!(aside.is_none());
+        assert_eq!(s.get("k").unwrap().as_deref(), Some("kept"));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cache_name_is_stable_and_distinct() {
         assert_eq!(cache_name("a"), cache_name("a"));
         assert_ne!(cache_name("a"), cache_name("b"));
         assert_eq!(cache_name("a").len(), 16);
     }
 }
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    fn row(id: &str, repo: Option<&str>) -> InstalledRow {
+        InstalledRow {
+            id: id.into(),
+            format: "mangayomi".into(),
+            name: "n".into(),
+            lang: "en".into(),
+            kind: "manga".into(),
+            version: "1".into(),
+            nsfw: false,
+            icon: None,
+            repo: repo.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn same_id_from_another_repo_conflicts() {
+        let installed = vec![row("7", Some("https://a.example/index.json"))];
+        assert!(conflicting_install(&installed, &row("7", Some("https://b.example/index.json"))).is_some());
+        assert!(conflicting_install(&installed, &row("7", None)).is_some());
+    }
+
+    #[test]
+    fn same_origin_updates_and_new_ids_do_not_conflict() {
+        let installed = vec![row("7", Some("https://a.example/index.json"))];
+        assert!(conflicting_install(&installed, &row("7", Some("https://a.example/index.json"))).is_none());
+        assert!(conflicting_install(&installed, &row("8", Some("https://b.example/index.json"))).is_none());
+    }
+}
+

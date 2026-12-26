@@ -21,13 +21,14 @@ export interface PlayerPrefs {
   autoFullscreen: boolean
   askScoreAt: 85 | 90 | 95 | 100 // percent of the last episode; 100 is when it ends
   brightness: number; contrast: number; saturation: number // percent
+  boost: 1 | 1.5 | 2 // extra loudness on top of the volume (downloads and HLS only)
 }
 
 const KEY = 'koma.player'
 export const playerDefaults: PlayerPrefs = {
   volume: 1, muted: false, speed: 1, fit: 'contain', subSize: 100, subBg: 'shadow', subLift: 6, subDefault: true, subLang: 'en',
   subFont: 'sans', subColor: '#ffffff', subWeight: 600, subBoxOpacity: 72, skipSeconds: 10, arrowSeconds: 5, hideDelay: 2.8,
-  dblClick: 'fullscreen', wheel: 'volume', timeMode: 'both', autoFullscreen: false, askScoreAt: 85, brightness: 100, contrast: 100, saturation: 100,
+  dblClick: 'fullscreen', wheel: 'volume', timeMode: 'both', autoFullscreen: false, askScoreAt: 85, brightness: 100, contrast: 100, saturation: 100, boost: 1,
 }
 
 export function sanitizePlayer(r: Record<string, any>): PlayerPrefs {
@@ -57,6 +58,7 @@ export function sanitizePlayer(r: Record<string, any>): PlayerPrefs {
     autoFullscreen: !!r.autoFullscreen,
     askScoreAt: pick(r.askScoreAt, [85, 90, 95, 100] as const, d.askScoreAt),
     brightness: n(r.brightness, 50, 150, 100), contrast: n(r.contrast, 50, 150, 100), saturation: n(r.saturation, 0, 200, 100),
+    boost: pick(r.boost, [1, 1.5, 2] as const, 1),
   }
 }
 
@@ -100,4 +102,20 @@ export function closePlayer() {
   player.pip = false
   player.ctx = null
   player.local = null
+}
+
+/** What the viewer picked for one show, remembered across episodes and restarts. */
+export interface ShowPrefs {
+  sub?: string // subtitle label, or 'off'
+  subDelay?: number // seconds
+  audio?: string // audio track label
+  quality?: string // picture size label such as '720p', or 'Auto'
+  len?: number // episode length in seconds, used to look up skip times before the stream starts
+}
+const showStore = (key: string) => 'koma.show.' + key
+export function getShowPrefs(key: string): ShowPrefs {
+  try { return JSON.parse(localStorage.getItem(showStore(key)) ?? '{}') as ShowPrefs } catch { return {} }
+}
+export function setShowPrefs(key: string, patch: ShowPrefs) {
+  try { localStorage.setItem(showStore(key), JSON.stringify({ ...getShowPrefs(key), ...patch })) } catch { /* storage full or blocked */ }
 }

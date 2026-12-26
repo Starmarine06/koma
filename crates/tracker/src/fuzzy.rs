@@ -52,6 +52,11 @@ pub fn variants(q: &str) -> Vec<String> {
     }
     let join = |v: &[String]| v.join(" ");
     let mut out: Vec<String> = vec![join(&w)];
+    // each word on its own, longest first. Early on, so the cap below can't drop it: it is what still finds
+    // a title when only one word of a longer query is misspelled.
+    let mut by_len = w.clone();
+    by_len.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    out.extend(by_len.into_iter().filter(|x| x.len() >= 4));
     // swapped neighbouring letters: "specter" -> "spectre"
     for (i, word) in w.iter().enumerate() {
         let c: Vec<char> = word.chars().collect();
@@ -105,10 +110,6 @@ pub fn variants(q: &str) -> Vec<String> {
             out.push(w.join("/"));
         }
     }
-    // each word on its own, longest first
-    let mut by_len = w.clone();
-    by_len.sort_by_key(|x| std::cmp::Reverse(x.len()));
-    out.extend(by_len.into_iter().filter(|x| x.len() >= 4));
     let mut seen = std::collections::HashSet::new();
     seen.insert(words(q).join(" "));
     out.retain(|v| seen.insert(v.clone()));
@@ -125,6 +126,14 @@ mod tests {
         assert!(variants("in/specter").contains(&"in spectre".to_string()));
         assert!(variants("inspectre").contains(&"in spectre".to_string()));
         assert!(variants("narutto").iter().any(|v| v == "naruto"));
+    }
+
+    #[test]
+    fn a_misspelled_word_in_a_long_query_still_tries_each_word() {
+        let v = variants("jujutsu kaisan");
+        assert!(v.contains(&"jujutsu".to_string()), "{v:?}");
+        assert!(v.contains(&"kaisan".to_string()), "{v:?}");
+        assert!(v.len() <= 24);
     }
 
     #[test]

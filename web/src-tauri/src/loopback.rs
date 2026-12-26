@@ -210,6 +210,32 @@ async fn send_stream(sock: &mut TcpStream, http: reqwest::Client, req: &Request)
     let content_range = text("content-range");
     let final_url = r.url().to_string();
     let length = r.content_length();
+    if let (Some((start, end)), 200) = (req.range.as_deref().and_then(media::parse_range), status) {
+        // the server ignored the range: answer with just the part that was asked for
+        let Ok((slice, total)) = media::read_window(r, start, end).await else {
+            return empty(sock, 502).await;
+        };
+        if slice.is_empty() {
+            return empty(sock, 416).await;
+        }
+        let last = start + slice.len() as u64 - 1;
+        let total = total.map_or("*".to_owned(), |t| t.to_string());
+        let cr = format!("bytes {start}-{last}/{total}");
+        let len_s = slice.len().to_string();
+        let h = [
+            ("Content-Type", ctype.as_str()),
+            ("Accept-Ranges", "bytes"),
+            ("Cache-Control", "no-store"),
+            ("X-Final-Url", final_url.as_str()),
+            ("Content-Range", cr.as_str()),
+            ("Content-Length", len_s.as_str()),
+        ];
+        sock.write_all(&head(206, &h)).await?;
+        if req.method != "HEAD" {
+            sock.write_all(&slice).await?;
+        }
+        return Ok(());
+    }
     let length_s = length.map(|l| l.to_string());
     let mut h = vec![("Content-Type", ctype.as_str()), ("Accept-Ranges", "bytes"), ("Cache-Control", "no-store"), ("X-Final-Url", final_url.as_str())];
     if let Some(l) = &length_s {

@@ -24,7 +24,7 @@
 
 {#if tip.open && tip.data}
   {@const d = tip.data}
-  <div class="tip" bind:this={box} role="tooltip" style="left: {left}px; top: {top}px; width: {W}px; transform-origin: {right ? 'left' : 'right'} 24px"
+  <div class="tip" id="koma-tip" bind:this={box} role="tooltip"style="left: {left}px; top: {top}px; width: {W}px; transform-origin: {right ? 'left' : 'right'} 24px"
     in:pop={{ dir: right ? -1 : 1 }} out:pop={{ dir: right ? -1 : 1, out: true }}>
     <div class="head" style="--i: 0">
       <b class="t">{d.title}</b>
